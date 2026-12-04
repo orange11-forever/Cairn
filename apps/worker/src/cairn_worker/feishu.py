@@ -4,6 +4,7 @@ import math
 import re
 import unicodedata
 from collections.abc import Callable, Mapping
+from contextlib import suppress
 from dataclasses import dataclass, field
 from http.client import HTTPException
 from time import monotonic
@@ -165,10 +166,9 @@ def _bounded_business_code(response: object) -> object:
 
 
 def _close_quietly(value: object) -> None:
-    try:
+    # Cleanup must not replace the safe failure raised by the caller.
+    with suppress(Exception):
         cast(Any, value).close()
-    except Exception:  # noqa: BLE001, S110 -- cleanup must not replace the safe failure
-        pass
 
 
 def _valid_utf8_text(value: object, *, maximum_length: int | None = None) -> str | None:

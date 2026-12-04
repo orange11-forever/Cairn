@@ -2,19 +2,13 @@ import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-quer
 import { useEffect, useId, useRef, useState } from "react";
 import { bindRepository, fetchGitHubConnection, fetchGitHubRepositories, fetchWorkspace, unbindRepository } from "../../api/workspace.ts";
 import { useAbortableAction } from "../../hooks/useAbortableAction.ts";
+import { getDesktopHost } from "../../lib/desktopHost.ts";
 import { useSession } from "../../session/SessionContext.tsx";
 import { GitHubRepositoryAccess } from "../GitHubRepositoryAccess.tsx";
 
-type DesktopHost = {
-  postMessage(value: string): void;
-  addEventListener(type: "message", listener: (event: MessageEvent<unknown>) => void): void;
-  removeEventListener(type: "message", listener: (event: MessageEvent<unknown>) => void): void;
-};
-function host() { return (window as Window & { chrome?: { webview?: DesktopHost } }).chrome?.webview; }
-
 export function ProjectRepository({ projectId, canWrite, initiallyOpen = false }: { projectId: string; canWrite: boolean; initiallyOpen?: boolean }) {
   const [open, setOpen] = useState(initiallyOpen);
-  if (!host()) return null;
+  if (!getDesktopHost()) return null;
   return <details className="project-repository" open={open} onToggle={event => setOpen(event.currentTarget.open)}>
     <summary>代码仓库</summary>
     {open && <RepositoryEditor key={projectId} projectId={projectId} canWrite={canWrite} />}
@@ -49,7 +43,7 @@ function RepositoryEditor({ projectId, canWrite }: { projectId: string; canWrite
   const selected = items.find(item => String(item.id) === repositoryId);
   useEffect(() => { setRepositoryId(""); }, [connection.data?.account?.id]);
   useEffect(() => {
-    const native = host();
+    const native = getDesktopHost();
     function selectedFolder(event: MessageEvent<unknown>) {
       const value = event.data;
       if (!selecting.current || typeof value !== "object" || value === null || !("type" in value) || value.type !== "cairn:repository:folder") return;
@@ -115,7 +109,7 @@ function RepositoryEditor({ projectId, canWrite }: { projectId: string; canWrite
         <label htmlFor={id + "path"}>{mode === "clone" ? "新目录完整路径" : "本地仓库目录"}</label>
         <div className="repository-path">
           <input id={id + "path"} value={path} onChange={event => setPath(event.target.value)} required autoComplete="off" spellCheck={false} aria-describedby={id + "hint"} />
-          <button type="button" onClick={() => { selecting.current = true; host()?.postMessage("cairn:repository:folder"); }}>{mode === "clone" ? "选择父目录…" : "选择目录…"}</button>
+          <button type="button" onClick={() => { selecting.current = true; getDesktopHost()?.postMessage("cairn:repository:folder"); }}>{mode === "clone" ? "选择父目录…" : "选择目录…"}</button>
         </div>
         <p id={id + "hint"}>{mode === "clone" ? "填写尚不存在的新目录；克隆不会覆盖已有目录。" : "选择包含 .git 的仓库根目录。选择 GitHub 仓库后，origin 必须与之匹配。"}</p>
         {binding && <p>更换关联后，原目录和代码文件会保留。</p>}

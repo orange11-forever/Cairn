@@ -177,7 +177,9 @@ class CodingDelivery:
                 try:
                     with lock.open('xb') as stream:
                         owned = True
-                        stream.write(prepared_bytes); stream.flush(); os.fsync(stream.fileno())
+                        stream.write(prepared_bytes)
+                        stream.flush()
+                        os.fsync(stream.fileno())
                     self.authorize()
                     self._snapshot(run, CodingDeliveryState())
                     may_have_updated = True

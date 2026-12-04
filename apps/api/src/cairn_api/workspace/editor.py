@@ -6,7 +6,7 @@ import re
 import secrets
 import stat
 from collections.abc import Generator
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path, PurePosixPath
 from uuid import UUID
 
@@ -340,10 +340,9 @@ class RepositoryEditor:
                                     "workspace_file_conflict", "同名文件已存在，草稿已保留", 409
                                 ) from None
                     finally:
-                        try:
+                        with suppress(FileNotFoundError):
+                            # Successful atomic replacement consumed the temporary name.
                             os.unlink(temporary, dir_fd=parent_fd)
-                        except FileNotFoundError:
-                            pass  # Successful atomic replacement consumed the temporary name.
             except OSError:
                 raise github_problem(
                     "workspace_write_failed",

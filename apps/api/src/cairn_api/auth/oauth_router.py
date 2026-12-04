@@ -22,7 +22,6 @@ from cairn_api.auth.schemas import IdentityContextResponse
 from cairn_api.db.session import get_db
 from cairn_api.errors import ApiProblem, ErrorBody
 from cairn_api.settings import Settings
-from cairn_api.workspace.local import DesktopWorkspace
 
 router = APIRouter(prefix="/api/v1/auth", tags=["identity"])
 SessionDependency = Annotated[Session, Depends(get_db)]
@@ -41,8 +40,9 @@ def _enabled_clients(request: Request) -> dict[ProviderName, str]:
         name: adapter.client_id for name, adapter in _providers(request).items()
     }
     workspace = getattr(request.app.state, "desktop_workspace", None)
-    if isinstance(workspace, DesktopWorkspace) and workspace.client_id:
-        clients["github"] = workspace.client_id
+    desktop_client_id = getattr(workspace, "client_id", None)
+    if isinstance(desktop_client_id, str) and desktop_client_id:
+        clients["github"] = desktop_client_id
     return clients
 
 

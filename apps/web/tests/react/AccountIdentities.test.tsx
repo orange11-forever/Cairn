@@ -1,23 +1,19 @@
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { QueryClientProvider } from "@tanstack/react-query";
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, expect, test, vi } from "vitest";
 
+import type { IdentityContext } from "../../src/api/auth.ts";
 import { AccountIdentitiesPage } from "../../src/pages/AccountIdentitiesPage.tsx";
 import { SessionProvider } from "../../src/session/SessionContext.tsx";
+import { createTestQueryClient, jsonResponse, makeIdentity } from "./helpers.ts";
 
-const identity = {
-  user: { id: "00000000-0000-4000-8000-000000001001", email: "demo@cairn.dev", displayName: "演示用户" },
-  organization: { id: "00000000-0000-4000-8000-000000002001", slug: "cairn-demo", name: "Cairn Demo" },
-  membership: { id: "00000000-0000-4000-8000-000000003001", role: "owner" as const }, csrfToken: "csrf-test",
-};
+const identity = makeIdentity({ csrfToken: "csrf-test" });
 const linkedId = "00000000-0000-4000-8000-000000004001";
-const response = (body: unknown, status = 200) => new Response(JSON.stringify(body), {
-  status, headers: { "Content-Type": "application/json" },
-});
-function mount(restoredIdentity: import("../../src/api/auth.ts").IdentityContext = identity) {
-  const queries = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+const response = jsonResponse;
+function mount(restoredIdentity: IdentityContext = identity) {
+  const queries = createTestQueryClient();
   render(<MemoryRouter><QueryClientProvider client={queries}>
     <SessionProvider restoredIdentity={restoredIdentity}><AccountIdentitiesPage /></SessionProvider>
   </QueryClientProvider></MemoryRouter>);

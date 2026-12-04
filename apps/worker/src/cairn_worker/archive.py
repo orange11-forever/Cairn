@@ -478,7 +478,7 @@ def _put_entry(store: ObjectStore, entry: _PreparedEntry, object_key: str) -> bo
         except (ObjectNotFound, ObjectStoreUnavailable):
             raise _failure("object_store_unavailable") from None
         if not _matches(raced, entry):
-            raise _failure("object_store_unavailable")
+            raise _failure("object_store_unavailable") from None
         return False
 
 

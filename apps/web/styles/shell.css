@@ -66,6 +66,13 @@
 .nav-indicator .stone { display: block; width: 100%; height: 100%; background: var(--color-accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--color-accent) 18%, transparent); animation: nav-stone-land 320ms var(--motion-ease-out); }
 @keyframes nav-stone-land { 0% { transform: none; } 45% { transform: translateX(8px) rotate(-20deg); } 80% { transform: translateY(1px) scale(1.25, 0.75); } 100% { transform: none; } }
 
+/* 路由懒加载占位：延迟显示，快速网络下不闪烁。 */
+.route-loading { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: var(--space-3); min-height: 240px; color: var(--color-muted); font-size: var(--text-sm); animation: route-loading-reveal 1ms 240ms both; }
+.route-loading-bar { position: relative; width: 120px; height: 3px; overflow: hidden; border-radius: 999px; background: var(--color-border); }
+.route-loading-bar::after { content: ''; position: absolute; inset: 0; width: 40%; border-radius: 999px; background: var(--color-accent); animation: route-loading-slide 1.2s ease-in-out infinite; }
+@keyframes route-loading-reveal { from { opacity: 0; } to { opacity: 1; } }
+@keyframes route-loading-slide { from { transform: translateX(-100%); } to { transform: translateX(250%); } }
+
 @media (min-width: 601px) and (max-width: 1100px) {
   .product-header .product-brand .cairn-brand-mark { font-size: 0; gap: 0; }
   .primary-nav { padding: 16px 8px; }
@@ -81,6 +88,7 @@
   .nav-indicator { transition: none; }
   .nav-indicator .stone { animation: none; }
   .primary-nav a:active { transform: none; }
+  .route-loading-bar::after { animation: none; }
 }
 
 @media (max-width: 600px) {

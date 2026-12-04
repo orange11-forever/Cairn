@@ -8,54 +8,30 @@ import { load } from "js-yaml";
 const REPOSITORY_ROOT = join(import.meta.dirname, "../../../..");
 const WORKFLOW_PATH = join(REPOSITORY_ROOT, ".github/workflows/ci.yml");
 
-const EXPECTED_ACTIONS = [
+const ALLOWED_ACTIONS = new Set([
   "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
   "pnpm/action-setup@0977fd99725f1db4007ccb2928dbb4e90d06cc86",
   "actions/setup-node@820762786026740c76f36085b0efc47a31fe5020",
   "actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97",
   "astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9",
-];
+]);
 
-const EXPECTED_STEPS = [
-  {
-    name: "Checkout repository",
-    uses: EXPECTED_ACTIONS[0],
-    with: { "persist-credentials": false },
-  },
-  {
-    name: "Install pnpm",
-    uses: EXPECTED_ACTIONS[1],
-    with: { version: "10.34.5", run_install: false },
-  },
-  {
-    name: "Set up Node.js",
-    uses: EXPECTED_ACTIONS[2],
-    with: {
-      "node-version": "22",
-      cache: "pnpm",
-      "cache-dependency-path": "pnpm-lock.yaml",
-    },
-  },
-  {
-    name: "Set up Python",
-    uses: EXPECTED_ACTIONS[3],
-    with: { "python-version": "3.12" },
-  },
-  {
-    name: "Set up uv",
-    uses: EXPECTED_ACTIONS[4],
-    with: { "enable-cache": true, "cache-dependency-glob": "uv.lock" },
-  },
-  { name: "Install Node.js dependencies", run: "pnpm install --frozen-lockfile" },
-  {
-    name: "Install Python dependencies",
-    run: "uv sync --all-packages --all-groups --frozen",
-  },
-  {
-    name: "Install Chromium",
-    run: "pnpm --filter cairn-web exec playwright install --with-deps chromium",
-  },
-  { name: "Run full verification", run: "pnpm verify" },
+const EXPECTED_WORKER_JOBS = ["static", "web", "python", "core"];
+
+const REQUIRED_VERIFY_CHECKS = [
+  "test:sdk",
+  "typecheck:sdk",
+  "check:sdk",
+  "test:web",
+  "typecheck:web",
+  "pytest apps/api/tests",
+  "lint:api",
+  "typecheck:api",
+  "build:api",
+  "pytest apps/worker/tests",
+  "lint:worker",
+  "typecheck:worker",
+  "verify:core",
 ];
 
 async function readWorkflow() {
@@ -104,32 +80,62 @@ function validateWorkflow(source) {
     "cancel-in-progress": "${{ github.event_name == 'pull_request' }}",
   });
 
-  assertExactKeys(workflow.jobs, ["verify"], "job");
+  assertExactKeys(workflow.jobs, [...EXPECTED_WORKER_JOBS, "verify"], "job");
+
+  const runCommands = [];
+  for (const jobName of EXPECTED_WORKER_JOBS) {
+    const job = workflow.jobs[jobName];
+    assertExactKeys(job, ["name", "runs-on", "timeout-minutes", "env", "steps"], `${jobName} job`);
+    assert.equal(job["runs-on"], "ubuntu-24.04");
+    assert.ok(
+      Number.isInteger(job["timeout-minutes"]) &&
+        job["timeout-minutes"] > 0 &&
+        job["timeout-minutes"] <= 30,
+      `${jobName} job must have a bounded timeout`,
+    );
+    assert.deepEqual(job.env, { CI: "true" });
+    assert.ok(Array.isArray(job.steps) && job.steps.length > 0);
+
+    const checkout = job.steps[0];
+    assert.equal(
+      checkout.uses,
+      "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+      `${jobName} job must start with pinned checkout`,
+    );
+    assert.deepEqual(checkout.with, { "persist-credentials": false });
+
+    for (const step of job.steps) {
+      if ("uses" in step) {
+        assert.match(
+          step.uses,
+          /^[^@]+@[0-9a-f]{40}$/,
+          `action must use a full commit SHA: ${step.uses}`,
+        );
+        assert.ok(ALLOWED_ACTIONS.has(step.uses), `action is not allowlisted: ${step.uses}`);
+      }
+      if (typeof step.run === "string") {
+        runCommands.push(step.run);
+      }
+    }
+  }
+
   const verify = workflow.jobs.verify;
   assertExactKeys(
     verify,
-    ["name", "runs-on", "timeout-minutes", "env", "steps"],
+    ["name", "runs-on", "timeout-minutes", "needs", "steps"],
     "verify job",
   );
   assert.equal(verify.name, "Full verification");
   assert.equal(verify["runs-on"], "ubuntu-24.04");
-  assert.equal(verify["timeout-minutes"], 30);
-  assert.deepEqual(verify.env, { CI: "true" });
-  assert.deepEqual(verify.steps, EXPECTED_STEPS, "verify steps must be exact");
+  assert.deepEqual(verify.needs, EXPECTED_WORKER_JOBS);
 
-  const actions = verify.steps
-    .filter((step) => "uses" in step)
-    .map((step) => step.uses);
-  assert.deepEqual(actions, EXPECTED_ACTIONS);
-  for (const action of actions) {
-    assert.match(
-      action,
-      /^[^@]+@[0-9a-f]{40}$/,
-      `action must use a full commit SHA: ${action}`,
+  const combinedRuns = runCommands.join("\n");
+  for (const check of REQUIRED_VERIFY_CHECKS) {
+    assert.ok(
+      combinedRuns.includes(check),
+      `CI jobs must cover required verification check: ${check}`,
     );
   }
-
-  assert.equal(verify.steps.filter((step) => step.run === "pnpm verify").length, 1);
   assert.equal(hasKey(workflow, "continue-on-error"), false);
 }
 
@@ -138,7 +144,7 @@ function replaceOnce(source, target, replacement) {
   return source.replace(target, replacement);
 }
 
-test("CI workflow has the exact secure verification structure", async () => {
+test("CI workflow has the exact secure parallel verification structure", async () => {
   validateWorkflow(await readWorkflow());
 });
 
@@ -156,25 +162,21 @@ test("CI workflow rejects job-level permission overrides", async () => {
     "    timeout-minutes: 30\n",
     "    timeout-minutes: 30\n    permissions:\n      contents: write\n",
   );
-  assert.throws(() => validateWorkflow(mutated), /verify job keys must be exact/);
+  assert.throws(() => validateWorkflow(mutated), /core job keys must be exact/);
 });
 
 test("CI workflow rejects extra unpinned actions", async () => {
   const workflow = await readWorkflow();
   const mutated = replaceOnce(
     workflow,
-    "      - name: Run full verification\n        run: pnpm verify\n",
-    "      - name: Run full verification\n        run: pnpm verify\n\n      - name: Upload artifact\n        uses: actions/upload-artifact@main\n",
+    "      - name: Run core integration and browser verification\n        run: pnpm verify:core\n",
+    "      - name: Run core integration and browser verification\n        run: pnpm verify:core\n\n      - name: Upload artifact\n        uses: actions/upload-artifact@main\n",
   );
-  assert.throws(() => validateWorkflow(mutated), /verify steps must be exact/);
+  assert.throws(() => validateWorkflow(mutated), /action must use a full commit SHA/);
 });
 
 test("CI workflow rejects extra jobs", async () => {
   const workflow = await readWorkflow();
-  const mutated = replaceOnce(
-    workflow,
-    "      - name: Run full verification\n        run: pnpm verify\n",
-    "      - name: Run full verification\n        run: pnpm verify\n\n  publish:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: echo publish\n",
-  );
+  const mutated = `${workflow}\n  publish:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: echo publish\n`;
   assert.throws(() => validateWorkflow(mutated), /job keys must be exact/);
 });

@@ -4,6 +4,7 @@ import { Bot, ExternalLink } from 'lucide-react';
 import { useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { fetchCodingOverview, setCodingConcurrency } from '../../api/workspace.ts';
+import { isDesktopHost } from '../../lib/desktopHost.ts';
 import { useSession } from '../../session/SessionContext.tsx';
 import { running, statuses } from './CodingPanel.tsx';
 import { deliveryLabels } from './CodingDeliveryPanel.tsx';
@@ -11,8 +12,7 @@ import '../../../styles/coding-overview.css';
 
 export function CodingOverview() {
   const { session } = useSession();
-  const desktop = Boolean((window as Window & { chrome?: { webview?: unknown } }).chrome?.webview);
-  if (!session || !desktop) return null;
+  if (!session || !isDesktopHost()) return null;
   return <Overview key={session.generation} />;
 }
 

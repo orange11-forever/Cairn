@@ -1,14 +1,14 @@
 import { FitAddon } from '@xterm/addon-fit';
 import { Terminal } from '@xterm/xterm';
-import { Eraser, Folder, GitBranch, Info, Play, Square, TerminalSquare } from 'lucide-react';
+import { Eraser, Folder, Info, Play, ShieldAlert, Square, TerminalSquare } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { closeTerminal, fetchFileTree, fetchTerminal, resizeTerminal, startTerminal, writeTerminal, type TerminalSnapshot } from '../../api/workspace.ts';
 import { useSession } from '../../session/SessionContext.tsx';
 import '@xterm/xterm/css/xterm.css';
 import '../../../styles/terminal.css';
 
-export function TerminalPanel({ projectId, workspaceId, localPath, branch }: {
-  projectId: string; workspaceId?: string; localPath: string; branch?: string | null;
+export function TerminalPanel({ projectId, workspaceId, localPath }: {
+  projectId: string; workspaceId?: string; localPath: string;
 }) {
   const { session } = useSession();
   const host = useRef<HTMLDivElement>(null);
@@ -18,7 +18,7 @@ export function TerminalPanel({ projectId, workspaceId, localPath, branch }: {
   const input = useRef<(data: string) => void>(() => {});
   const [snapshot, setSnapshot] = useState<TerminalSnapshot | null>(null);
   const [ready, setReady] = useState(false);
-  const [allowed, setAllowed] = useState(false);
+  const [confirming, setConfirming] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [connection, setConnection] = useState(0);
@@ -163,7 +163,8 @@ export function TerminalPanel({ projectId, workspaceId, localPath, branch }: {
     try {
       const signal = AbortSignal.any([control.current.signal, session.signal]);
       const workspace = await fetchFileTree(projectId, signal);
-      await startTerminal(projectId, { workspaceId: workspace.workspaceId, allowExecution: allowed, cols: Math.min(terminal.current?.cols ?? 100, 500), rows: Math.min(terminal.current?.rows ?? 24, 200) }, session.identity.csrfToken, signal);
+      await startTerminal(projectId, { workspaceId: workspace.workspaceId, allowExecution: true, cols: Math.min(terminal.current?.cols ?? 100, 500), rows: Math.min(terminal.current?.rows ?? 24, 200) }, session.identity.csrfToken, signal);
+      setConfirming(false);
       setConnection(value => value + 1);
     } catch (cause) { if (!control.current.signal.aborted) setError(cause instanceof Error ? cause.message : '无法启动终端'); }
     finally { setBusy(false); }
@@ -185,32 +186,36 @@ export function TerminalPanel({ projectId, workspaceId, localPath, branch }: {
   }
 
   const status = error ? '连接异常' : !ready ? '正在连接' : !snapshot ? '未启动' : running ? '运行中' : snapshot.status === 'failed' ? '已中断' : snapshot.status === 'stopped' ? '已关闭' : `已退出 · ${snapshot.exitCode ?? '未知退出码'}`;
-  return <section className="code-terminal" aria-label="项目交互终端" data-running={running}>
+  const directory = snapshot?.localPath ?? localPath;
+  const folder = directory.split(/[\\/]/).filter(Boolean).pop() ?? directory;
+  // Until a session exists the terminal is a single bar, leaving the height to the editor.
+  const collapsed = !snapshot && !error;
+  return <section className="code-terminal" aria-label="项目交互终端" data-running={running} data-collapsed={collapsed ? 'true' : undefined}>
     <header className="terminal-toolbar">
-      <h2><TerminalSquare size={16} aria-hidden="true" />终端</h2>
-      {snapshot?.shell && <span className="terminal-shell">{snapshot.shell}</span>}
+      <h2><TerminalSquare size={15} aria-hidden="true" />终端</h2>
       <span className={`terminal-status${running ? ' is-running' : ''}${error ? ' is-error' : ''}`} role="status"><span aria-hidden="true" />{status}</span>
+      <span className="terminal-location" title={directory}><Folder size={13} aria-hidden="true" />{folder}{snapshot?.shell && <span className="terminal-shell">{snapshot.shell}</span>}</span>
       <div className="terminal-actions">
-        {snapshot && <button type="button" disabled={!ready} title="清除可见输出" onClick={() => terminal.current?.clear()}><Eraser size={14} aria-hidden="true" />清屏</button>}
-        {running && <><button type="button" aria-label="中断 Ctrl+C" title="中断当前命令，保留会话" disabled={busy || !!error} onClick={() => { input.current('\x03'); terminal.current?.focus(); }}><Square size={11} aria-hidden="true" />中断<kbd>^C</kbd></button><button className="terminal-close" type="button" title="结束会话与子进程" disabled={busy} onClick={() => void stop()}>结束会话</button></>}
+        {snapshot && <button type="button" className="terminal-icon" aria-label="清屏" title="清除可见输出" disabled={!ready} onClick={() => terminal.current?.clear()}><Eraser size={14} aria-hidden="true" /></button>}
+        {running && <><button type="button" className="terminal-icon" aria-label="中断 Ctrl+C" title="中断当前命令（Ctrl+C），保留会话" disabled={busy || !!error} onClick={() => { input.current('\x03'); terminal.current?.focus(); }}><Square size={12} aria-hidden="true" /></button><button className="terminal-close" type="button" title="结束会话与子进程" disabled={busy} onClick={() => void stop()}>结束会话</button></>}
+        {ready && !running && !confirming && <button type="button" className="terminal-launch" disabled={!workspaceId || busy || !!error} onClick={() => setConfirming(true)}><Play size={12} aria-hidden="true" />{snapshot ? '重新启动' : '启动终端'}</button>}
+        <details className="terminal-help"><summary aria-label="使用说明" title="使用说明"><Info size={14} aria-hidden="true" /></summary><div className="terminal-help-body">
+          <p><kbd>Ctrl+C</kbd> 中断 · <kbd>Ctrl+Shift+C</kbd> 复制</p>
+          <p>切换页面保留会话；退出账号或关闭应用会结束进程。拖动编辑器与终端之间的分隔线调整高度。终端中的文件修改需在编辑器中刷新查看。</p>
+          <p>项目目录：<code>{directory}</code></p>
+        </div></details>
       </div>
     </header>
+    {confirming && !running && <div className="terminal-confirm" role="group" aria-label="确认终端执行权限">
+      <ShieldAlert size={16} aria-hidden="true" />
+      <p>终端会以当前系统用户权限执行你输入的命令，可访问该用户有权限的文件和网络。</p>
+      <button type="button" disabled={busy} onClick={() => setConfirming(false)}>取消</button>
+      <button type="button" className="terminal-confirm-start" disabled={!workspaceId || busy || !!error} onClick={() => void start()}>{busy ? '正在启动…' : '允许并启动'}</button>
+    </div>}
     {error && <div className="terminal-error" role="alert">{error}<button type="button" disabled={busy} onClick={() => setConnection(value => value + 1)}>重新连接</button></div>}
     {snapshot?.error && <p className="terminal-error" role="alert">{snapshot.error}</p>}
     <div className="terminal-surface">
       <div className="terminal-screen" ref={host} aria-label="终端输入与输出" hidden={!snapshot} />
-      {ready && !snapshot && <div className="terminal-empty">
-        <div className="terminal-prompt-preview"><span className="terminal-preview-path" title={localPath}><Folder size={14} aria-hidden="true" />{localPath}</span>{branch && <span className="terminal-preview-branch"><GitBranch size={13} aria-hidden="true" />{branch}</span>}</div>
-        <div className="terminal-preview-input"><span aria-hidden="true">❯</span><p>确认执行权限后，开始输入命令。</p></div>
-      </div>}
     </div>
-    {ready && !running && <div className="terminal-start">
-      <label><input type="checkbox" checked={allowed} onChange={event => setAllowed(event.target.checked)} />允许以当前系统用户权限执行我输入的命令。</label>
-      <button type="button" disabled={!allowed || !workspaceId || busy || !!error} onClick={() => void start()}><Play size={13} aria-hidden="true" />{busy ? '正在启动…' : '启动终端'}</button>
-    </div>}
-    <footer className="terminal-footer">
-      <span><kbd>Ctrl+C</kbd> 中断<span className="terminal-shortcut"><kbd>Ctrl+Shift+C</kbd> 复制</span></span>
-      <details className="terminal-help"><summary><Info size={12} aria-hidden="true" />使用说明</summary><p>切换页面保留会话；退出账号或关闭应用会结束进程。拖动编辑器与终端之间的分隔线调整高度；窄屏可拖动命令区域右下角。终端中的文件修改需在编辑器中刷新查看。</p><p>项目目录：<code>{snapshot?.localPath ?? localPath}</code></p></details>
-    </footer>
   </section>;
 }

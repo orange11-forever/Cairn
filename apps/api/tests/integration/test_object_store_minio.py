@@ -1,7 +1,7 @@
 import hashlib
 import os
 import time
-from contextlib import closing
+from contextlib import closing, suppress
 from datetime import timedelta
 from uuid import uuid4
 
@@ -168,16 +168,11 @@ def test_minio_checksum_bound_create_only_upload_and_safe_download() -> None:
             store.stat(object_key=object_key)
     finally:
         for cleanup_key in (object_key, expired_object_key):
-            try:
+            # Best-effort cleanup after a partial object-store failure.
+            with suppress(ObjectStoreError):
                 store.delete_object(object_key=cleanup_key)
-            except ObjectStoreError:
-                # Best-effort cleanup after a partial object-store failure.
-                pass
         http_client.close()
         store.close()
-        with closing(raw_client):
-            try:
-                raw_client.delete_bucket(Bucket=bucket)
-            except ClientError:
-                # The bucket may not exist or may still contain a failed upload.
-                pass
+        with closing(raw_client), suppress(ClientError):
+            # The bucket may not exist or may still contain a failed upload.
+            raw_client.delete_bucket(Bucket=bucket)

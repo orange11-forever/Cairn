@@ -277,7 +277,8 @@ def test_real_push_is_create_only_and_lost_response_requires_reconciliation(para
         assert arguments[-2] == 'https://github.com/test-owner/fixture.git'
         if race:
             git(bare, 'update-ref', 'refs/heads/' + branch, remote.base_sha)
-        local = [*arguments]; local[-2] = str(bare)
+        local = [*arguments]
+        local[-2] = str(bare)
         try:
             original(['-c', 'protocol.file.allow=always', *local], **kwargs)
         finally:
@@ -317,7 +318,8 @@ def test_crlf_working_file_is_committed_with_git_line_ending_rules(parallel: Fix
         step('run_command', argv=[sys.executable, '-c', 'from main import value; assert value == 1'], purpose='test', timeout_seconds=10),
         step('finish', summary='Checked CRLF source'),
     ]))
-    approve(runner, run); wait(runner, run, 'succeeded')
+    approve(runner, run)
+    wait(runner, run, 'succeeded')
     result = commit(CodingDelivery(runner, user, project, run.id))
     target = Path(result.local_path)
     assert (target / 'main.py').read_bytes() == b'value = 1\r\n'

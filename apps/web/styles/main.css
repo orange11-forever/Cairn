@@ -1204,7 +1204,8 @@ summary:focus-visible {
 
 .task-title-line {
   display: flex;
-  align-items: flex-start;
+  /* 标题按钮有 44px 触控高度，居中对齐让状态标签与标题文字同一水平线。 */
+  align-items: center;
   gap: var(--space-3);
   flex-wrap: wrap;
 }
@@ -1322,6 +1323,9 @@ summary:focus-visible {
 }
 
 .task-terminal-state {
+  display: flex;
+  align-items: center;
+  min-height: 44px;
   margin: 0;
   color: var(--color-muted);
   font-size: var(--text-md);

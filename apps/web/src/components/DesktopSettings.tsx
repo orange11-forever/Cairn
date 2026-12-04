@@ -1,12 +1,12 @@
 import { useEffect, useRef } from "react";
 import { Settings2 } from "lucide-react";
 
-type DesktopHost = { postMessage(message: string): void };
+import { getDesktopHost } from "../lib/desktopHost.ts";
 
 export function DesktopSettings() {
   const panel = useRef<HTMLDetailsElement>(null);
   const trigger = useRef<HTMLElement>(null);
-  const host = (window as Window & { chrome?: { webview?: DesktopHost } }).chrome?.webview;
+  const host = getDesktopHost();
   useEffect(() => {
     function outside(event: PointerEvent) {
       if (event.target instanceof Node && panel.current && !panel.current.contains(event.target)) panel.current.open = false;

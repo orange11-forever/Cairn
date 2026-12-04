@@ -5,6 +5,7 @@ import { useSearchParams } from "react-router-dom";
 import { fetchLinkedIdentities, fetchOAuthProviders, startOAuth, unlinkIdentity, type OAuthProvider } from "../api/oauth.ts";
 import { OAuthNotice } from "../components/OAuthNotice.tsx";
 import { useAbortableAction } from "../hooks/useAbortableAction.ts";
+import { isDesktopHost } from "../lib/desktopHost.ts";
 import { useSession } from "../session/SessionContext.tsx";
 import { GitHubDeviceAuthorization } from "../components/GitHubDeviceAuthorization.tsx";
 import { GitHubRepositoryAccess } from "../components/GitHubRepositoryAccess.tsx";
@@ -14,7 +15,7 @@ export function AccountIdentitiesPage() {
   const [params] = useSearchParams();
   const queryClient = useQueryClient();
   const [confirmId, setConfirmId] = useState<string | null>(null);
-  const desktop = Boolean((window as Window & { chrome?: { webview?: unknown } }).chrome?.webview);
+  const desktop = isDesktopHost();
   const key = ["account-identities", session?.generation];
   const identities = useQuery({ queryKey: key, enabled: session !== null,
     queryFn: ({ signal }) => fetchLinkedIdentities(AbortSignal.any([signal, session!.signal])) });

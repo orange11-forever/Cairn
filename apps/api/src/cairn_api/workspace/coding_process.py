@@ -1,6 +1,7 @@
 """Finite, non-interactive commands; kill the entire command tree on every exit."""
 
 import codecs
+import contextlib
 import os
 import queue
 import shutil
@@ -158,10 +159,8 @@ def run_command(
         if close_job is not None:
             close_job()
         elif os.name != 'nt':
-            try:
+            with contextlib.suppress(ProcessLookupError):
                 os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
         elif process.poll() is None:
             process.kill()
         process.wait(timeout=5)

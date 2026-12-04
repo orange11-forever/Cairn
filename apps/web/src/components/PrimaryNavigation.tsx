@@ -1,10 +1,10 @@
 import { BookOpenText, Bot, Code2, ListChecks, Settings2, type LucideIcon } from "lucide-react";
 import { NavLink, useLocation } from "react-router-dom";
 
+import { prefetchProjectModule } from "../app/routeModules.ts";
 import { projectModuleFromPath, projectPath, type ProjectModule } from "../app/projectRoutes.ts";
+import { getDesktopHost } from "../lib/desktopHost.ts";
 import { Stone } from "./trail/Stone.tsx";
-
-type DesktopHost = { postMessage(message: string): void };
 
 const MODULES: readonly { module: ProjectModule; label: string; icon: LucideIcon; desktopOnly: boolean }[] = [
   { module: "tasks", label: "任务", icon: ListChecks, desktopOnly: false },
@@ -16,7 +16,7 @@ const MODULES: readonly { module: ProjectModule; label: string; icon: LucideIcon
 export function PrimaryNavigation({ projectId }: { projectId: string | null }) {
   const { pathname, search } = useLocation();
   const currentModule = projectModuleFromPath(pathname);
-  const host = (window as Window & { chrome?: { webview?: DesktopHost } }).chrome?.webview;
+  const host = getDesktopHost();
   const items = MODULES.filter((item) => !item.desktopOnly || host !== undefined);
   const currentIndex = projectId === null ? -1 : items.findIndex((item) => item.module === currentModule);
 
@@ -43,7 +43,7 @@ export function PrimaryNavigation({ projectId }: { projectId: string | null }) {
             <li key={module}>
               {projectId === null
                 ? <span aria-disabled="true" className="nav-item-disabled">{content}</span>
-                : <NavLink aria-label={label} to={projectPath(projectId, module) + (keepConversation ? search : "")}>{content}</NavLink>}
+                : <NavLink aria-label={label} onFocus={() => prefetchProjectModule(module)} onPointerEnter={() => prefetchProjectModule(module)} to={projectPath(projectId, module) + (keepConversation ? search : "")}>{content}</NavLink>}
             </li>
           );
         })}

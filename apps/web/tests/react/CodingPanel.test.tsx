@@ -35,7 +35,7 @@ function mount(dirty = false, additional: CodingRun[] = [], selectedId?: string,
     return json(current);
   }));
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  render(<MemoryRouter initialEntries={[{ pathname: '/', search: selectedId ? '?run=' + selectedId : '', state }]}><QueryClientProvider client={client}><SessionProvider restoredIdentity={identity}><CodingPanel projectId={project} workspaceId={'a'.repeat(64)} localPath="/test/repo" assistant={assistant} modelName="测试模型" dirty={dirty} onCompare={() => {}} /></SessionProvider></QueryClientProvider></MemoryRouter>);
+  render(<MemoryRouter initialEntries={[{ pathname: '/', search: selectedId ? '?run=' + selectedId : '', state }]}><QueryClientProvider client={client}><SessionProvider restoredIdentity={identity}><CodingPanel projectId={project} workspaceId={'a'.repeat(64)} assistant={assistant} modelName="测试模型" dirty={dirty} onCompare={() => {}} /></SessionProvider></QueryClientProvider></MemoryRouter>);
   return { requests, client };
 }
 
