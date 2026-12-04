@@ -39,7 +39,8 @@ def test_coding_api_csrf_owner_approval_and_isolated_editor(oauth_client: TestCl
     headers = password_login(client)
     project = client.post('/api/v1/projects', json={'name': 'Coding API'}, headers=headers).json()['id']
     root, data = tmp_path / 'repo', tmp_path / 'data'
-    root.mkdir(); data.mkdir()
+    root.mkdir()
+    data.mkdir()
     subprocess.run(['git', '-C', str(root), 'init', '-b', 'main'], check=True, capture_output=True)
     (root / 'main.py').write_text('print(1)\n')
     subprocess.run(['git', '-C', str(root), 'add', 'main.py'], check=True, capture_output=True)
@@ -119,7 +120,8 @@ def test_parallel_api_snapshots_selected_agents_overview_and_concurrency(oauth_c
     headers = password_login(client)
     project = client.post('/api/v1/projects', json={'name': 'Parallel snapshot'}, headers=headers).json()['id']
     root, data = tmp_path / 'repo', tmp_path / 'data'
-    root.mkdir(); data.mkdir()
+    root.mkdir()
+    data.mkdir()
     subprocess.run(['git', '-C', str(root), 'init', '-b', 'main'], check=True, capture_output=True)
     (root / 'main.py').write_text('value = 1\n')
     subprocess.run(['git', '-C', str(root), 'add', 'main.py'], check=True, capture_output=True)

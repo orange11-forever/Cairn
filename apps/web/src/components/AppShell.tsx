@@ -1,5 +1,6 @@
 import type { IdentityContext } from "../api/auth.ts";
 import type { ApiError } from "../api/errors.ts";
+import { Suspense } from "react";
 import { Link, Outlet, useLocation } from "react-router-dom";
 
 import { projectIdFromPath, projectModuleFromPath, projectPath } from "../app/projectRoutes.ts";
@@ -25,7 +26,11 @@ export function AppShell({ identity, onLogout, logoutError }: { identity: Identi
   const layout = (
     <div className="app-layout">
       <PrimaryNavigation projectId={projectId} />
-      <main className="workspace"><Outlet /></main>
+      <main className="workspace">
+        <Suspense fallback={<div className="route-loading" role="status" aria-live="polite"><span className="route-loading-bar" aria-hidden="true" />正在加载页面…</div>}>
+          <Outlet />
+        </Suspense>
+      </main>
     </div>
   );
 

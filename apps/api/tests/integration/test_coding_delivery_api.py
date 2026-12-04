@@ -40,7 +40,8 @@ def test_delivery_api_owner_csrf_stale_snapshot_and_commit_contract(oauth_client
     headers = password_login(client)
     project = client.post('/api/v1/projects', json={'name': 'Delivery API'}, headers=headers).json()['id']
     root, data = tmp_path / 'repo', tmp_path / 'data'
-    root.mkdir(); data.mkdir()
+    root.mkdir()
+    data.mkdir()
     subprocess.run(['git', '-C', str(root), 'init', '-b', 'main'], check=True, capture_output=True)
     (root / 'main.py').write_text('value = 0\n')
     subprocess.run(['git', '-C', str(root), 'add', 'main.py'], check=True, capture_output=True)

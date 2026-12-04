@@ -29,7 +29,8 @@ def git(root: Path, *args: str) -> str:
 @pytest.fixture
 def parallel(tmp_path: Path) -> Iterator[tuple[CodingRunner, UUID, UUID, Path]]:
     root, data = tmp_path / '代码仓库', tmp_path / 'data'
-    root.mkdir(); data.mkdir()
+    root.mkdir()
+    data.mkdir()
     git(root, 'init', '-b', 'main')
     (root / 'main.py').write_text('value = 0\n')
     git(root, 'add', 'main.py')
@@ -104,7 +105,8 @@ def test_capacity_is_shared_across_projects_and_cancelling_queued_task_does_not_
     runner.workspace.bind_local(user, other, str(root))
     first = start_run(runner, user, project)
     second = start_run(runner, user, other, value=2)
-    wait(runner, first, 'awaiting_approval'); wait(runner, second, 'awaiting_approval')
+    wait(runner, first, 'awaiting_approval')
+    wait(runner, second, 'awaiting_approval')
     queued = start_run(runner, user, project, value=3)
     assert queued.status == 'queued' and not Path(queued.local_path).exists()
     next_run = start_run(runner, user, other, value=4)
@@ -147,7 +149,8 @@ def test_successful_dependency_exposes_results_and_same_agent_runs_serially(para
     assert same_agent.status == 'queued' and not captured
     approve(runner, first)
     wait(runner, first, 'succeeded')
-    wait(runner, same_agent, 'awaiting_approval'); wait(runner, dependent, 'awaiting_approval')
+    wait(runner, same_agent, 'awaiting_approval')
+    wait(runner, dependent, 'awaiting_approval')
     dependency = json.loads(json.dumps(captured[0]['dependency']))
     assert dependency['summary'] == 'Checked value 1'
     assert dependency['changes'][0]['after'] == 'value = 1\n'

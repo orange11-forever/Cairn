@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { cancelGitHubDevice, pollGitHubDevice, startGitHubDevice, type GitHubDeviceResult, type GitHubDeviceStarted } from "../api/workspace.ts";
 import { ApiError } from "../api/errors.ts";
 import { useAbortableAction } from "../hooks/useAbortableAction.ts";
+import { getDesktopHost } from "../lib/desktopHost.ts";
 import { useSessionErrorReporter } from "../session/SessionContext.tsx";
 
 export function GitHubDeviceAuthorization({ intent, label, csrfToken, signal, onComplete, disabled = false }: {
@@ -50,7 +51,7 @@ export function GitHubDeviceAuthorization({ intent, label, csrfToken, signal, on
     if (value) setAttempt(null);
   }
   function openAuthorization() {
-    const host = (window as Window & { chrome?: { webview?: { postMessage(value: string): void } } }).chrome?.webview;
+    const host = getDesktopHost();
     if (host) host.postMessage("cairn:github:authorize");
     else window.open("https://github.com/login/device", "_blank", "noopener,noreferrer");
   }

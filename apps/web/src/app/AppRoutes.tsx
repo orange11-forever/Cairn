@@ -1,3 +1,4 @@
+import { lazy } from "react";
 import { Navigate, Outlet, Route, Routes, useNavigate, useSearchParams } from "react-router-dom";
 import type { IdentityContext } from "../api/auth.ts";
 
@@ -7,14 +8,26 @@ import { LoginForm } from "../components/LoginForm.tsx";
 import { OAuthFinalize } from "../components/OAuthFinalize.tsx";
 import { TopoBackground } from "../components/trail/TopoBackground.tsx";
 import { StartupIntro } from "../components/StartupIntro.tsx";
-import { KnowledgePage } from "../pages/KnowledgePage.tsx";
-import { KnowledgeSourcesPage } from "../pages/KnowledgeSourcesPage.tsx";
-import { AccountIdentitiesPage } from "../pages/AccountIdentitiesPage.tsx";
-import { AgentDialoguePage } from "../pages/AgentDialoguePage.tsx";
-import { AgentsPage } from "../pages/AgentsPage.tsx";
-import { ProjectCreatePage, ProjectTasksPage, ProjectsPage } from "../pages/ProjectsPage.tsx";
-import { CodeWorkspacePage } from "../pages/CodeWorkspacePage.tsx";
+import {
+  loadAgentsPage,
+  loadCodeWorkspacePage,
+  loadKnowledgePage,
+  loadProjectCreatePage,
+  loadProjectTasksPage,
+  loadProjectsPage,
+} from "./routeModules.ts";
 import { useSession } from "../session/SessionContext.tsx";
+
+// Pages load on demand so the first screen only ships the shell; AppShell owns the Suspense boundary.
+const KnowledgePage = lazy(() => loadKnowledgePage().then(module => ({ default: module.KnowledgePage })));
+const KnowledgeSourcesPage = lazy(() => import("../pages/KnowledgeSourcesPage.tsx").then(module => ({ default: module.KnowledgeSourcesPage })));
+const AccountIdentitiesPage = lazy(() => import("../pages/AccountIdentitiesPage.tsx").then(module => ({ default: module.AccountIdentitiesPage })));
+const AgentDialoguePage = lazy(() => import("../pages/AgentDialoguePage.tsx").then(module => ({ default: module.AgentDialoguePage })));
+const AgentsPage = lazy(() => loadAgentsPage().then(module => ({ default: module.AgentsPage })));
+const ProjectsPage = lazy(() => loadProjectsPage().then(module => ({ default: module.ProjectsPage })));
+const ProjectCreatePage = lazy(() => loadProjectCreatePage().then(module => ({ default: module.ProjectCreatePage })));
+const ProjectTasksPage = lazy(() => loadProjectTasksPage().then(module => ({ default: module.ProjectTasksPage })));
+const CodeWorkspacePage = lazy(() => loadCodeWorkspacePage().then(module => ({ default: module.CodeWorkspacePage })));
 
 function LoginRoute() {
   const { status, establishSession } = useSession();

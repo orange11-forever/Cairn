@@ -255,9 +255,9 @@ def prepare_app(bundle: Path, data: Path, values: dict, origin: str, pg_port: in
         embedding_client=None
         if models.embedding
         else PausedEmbeddingClient(provider_key, embedding_model),
+        desktop_workspace=load_workspace(bundle, data),
     )
     app.state.desktop_model_status = public_status(models)
-    app.state.desktop_workspace = load_workspace(bundle, data)
     app.include_router(store.router())
     worker_database = Database(url)
     worker = WorkerRuntime(

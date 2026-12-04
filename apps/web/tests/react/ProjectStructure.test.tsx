@@ -5,7 +5,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, test, vi } from "vitest";
-import { ProjectTasksPage } from "../../src/pages/ProjectsPage.tsx";
+import { ProjectTasksPage } from "../../src/pages/ProjectTasksPage.tsx";
 import { TaskEditor } from "../../src/components/projects/TaskEditor.tsx";
 import { MemoryRouter, Navigate, Route, Routes, useLocation, useParams } from "react-router-dom";
 import { SessionProvider, useSession } from "../../src/session/SessionContext.tsx";

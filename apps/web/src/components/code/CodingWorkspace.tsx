@@ -28,9 +28,9 @@ export function CodingWorkspace({ projectId, localPath, assistant, modelName, on
     <div className="code-editor-column" ref={column} style={{ '--code-terminal-height': terminalHeight === null ? undefined : `${terminalHeight}px` } as CSSProperties}>
       <RepositoryEditorPanel projectId={projectId} localPath={localPath} onConnection={onConnection} agentComparison={comparison} refreshVersion={finished} />
       <ResizeHandle axis="y" direction={-1} className="code-height-resizer" label="调整编辑器和终端高度" pane={terminal} min={220} max={() => (column.current?.clientHeight ?? 0) - 268} onResize={setTerminalHeight} onReset={() => setTerminalHeight(null)} />
-      <div className="code-terminal-pane" ref={terminal}><TerminalPanel projectId={projectId} localPath={localPath} workspaceId={tree.data?.workspaceId} branch={tree.data?.branch} /></div>
+      <div className="code-terminal-pane" ref={terminal}><TerminalPanel projectId={projectId} localPath={localPath} workspaceId={tree.data?.workspaceId} /></div>
     </div>
     <ResizeHandle axis="x" direction={-1} className="code-agent-resizer" label="调整 Agent 面板宽度" pane={agent} min={240} max={() => (workspace.current?.clientWidth ?? 0) - 456} onResize={setAgentWidth} onReset={() => setAgentWidth(null)} />
-    <div className="code-agent-pane" ref={agent}><CodingPanel projectId={projectId} localPath={localPath} workspaceId={tree.data?.workspaceId} assistant={assistant} modelName={modelName} dirty={editors.tabs.some(isDirty)} onCompare={setComparison} onFinished={setFinished} /></div>
+    <div className="code-agent-pane" ref={agent}><CodingPanel projectId={projectId} workspaceId={tree.data?.workspaceId} assistant={assistant} modelName={modelName} dirty={editors.tabs.some(isDirty)} onCompare={setComparison} onFinished={setFinished} /></div>
   </div>;
 }

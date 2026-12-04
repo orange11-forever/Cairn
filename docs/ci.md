@@ -36,22 +36,20 @@ CI 只验证代码，不发布制品、不部署环境，也不需要仓库 Secr
 第三方及 GitHub 官方 Action 固定到审核过的完整提交 SHA，并在行尾标注对应版本，避免可变标签在
 不修改仓库的情况下改变 CI 行为。版本升级应作为独立依赖维护提交处理。
 
-## 单一验证任务
+## 并行验证与汇总门禁
 
-工作流只包含一个 `verify` job，步骤顺序如下：
+工作流将 `pnpm verify` 覆盖的 13 项检查拆分为 4 个并行 job，由最终汇总 job `verify`（`CI / Full verification`）统一把关：
 
-1. checkout 当前提交；
-2. 安装 pnpm、Node.js 22、Python 3.12 和 uv，并启用 pnpm/uv 下载缓存；
-3. 运行 `pnpm install --frozen-lockfile`；
-4. 运行 `uv sync --all-packages --all-groups --frozen`；
-5. 运行 `pnpm --filter cairn-web exec playwright install --with-deps chromium`；
-6. 运行 `pnpm verify`。
+1. `static`：并行执行 `test:sdk`、`typecheck:sdk`、`check:sdk`、`typecheck:web`、`lint:api`、`typecheck:api`、`lint:worker`、`typecheck:worker` 及 `build:api`；
+2. `web`：执行 `pnpm test:web`（Node 契约测试与 Vitest React 组件测试）；
+3. `python`：仅安装 Python 依赖，并行执行 `test:api` 与 `test:worker` 单元测试；
+4. `core`：安装 Playwright Chromium 后执行 `pnpm verify:core`（PostgreSQL 16 集成、MinIO 冒烟、生产构建、Chromium 与认证代理验证）；
+5. `verify`（`Full verification`）：通过 `needs: [static, web, python, core]` 汇总全部结果，继续作为 `main` 分支唯一的 required status check。
 
 缓存只保存包管理器下载内容，不缓存 `node_modules`、`.venv`、构建产物、数据库卷或浏览器结果。
 锁文件变化自然使相应缓存失效。
 
-`pnpm verify` 继续作为唯一质量门禁，负责共享契约、SDK 漂移、Web、API、Ruff、Pyright、发行包、
-PostgreSQL 16 集成、生产构建、Chromium 和认证代理验证。CI 不复制或重写这些阶段。
+本地执行 `pnpm verify` 时，`scripts/run-tasks.mjs` 同样按静态检查、单元测试/打包、`verify:core` 分阶段并行调度，保持与 CI 相同的完整验证范围。
 
 ## 失败与清理
 

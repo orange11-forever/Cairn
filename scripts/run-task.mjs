@@ -27,7 +27,10 @@ const TASKS = Object.freeze({
     UV,
     ["run", "--package", "cairn-api", "ruff", "check", "apps/api/src", "apps/api/tests"],
   ],
-  "typecheck:api": [UV, ["run", "--package", "cairn-api", "pyright"]],
+  "typecheck:api": [
+    UV,
+    ["run", "--package", "cairn-api", "pyright", "apps/api/src", "apps/api/tests"],
+  ],
   "build:api": [UV, ["build", "--package", "cairn-api"]],
   "db:migrate": [
     UV,
@@ -57,7 +60,10 @@ const TASKS = Object.freeze({
     "uv",
     ["run", "--package", "cairn-worker", "ruff", "check", "apps/worker/src", "apps/worker/tests"],
   ],
-  "typecheck:worker": ["uv", ["run", "--package", "cairn-worker", "pyright"]],
+  "typecheck:worker": [
+    "uv",
+    ["run", "--package", "cairn-worker", "pyright", "apps/worker/src", "apps/worker/tests"],
+  ],
   "infra:up": [process.execPath, ["scripts/infra.mjs", "up"]],
   "verify:core": [process.execPath, ["scripts/verify-core.mjs"]],
 });
@@ -72,28 +78,48 @@ export function taskInvocation(taskName, platform = process.platform) {
   return [command, [...args]];
 }
 
-export function runTask(taskName) {
+export function runTask(taskName, options = {}) {
+  const { capture = false } = options;
   const task = taskInvocation(taskName);
   if (task === undefined) {
-    console.error(`Unknown task: ${taskName}`);
+    const message = `Unknown task: ${taskName}\n`;
+    if (capture) return Promise.resolve({ taskName, exitCode: 2, output: message });
+    process.stderr.write(message);
     return Promise.resolve(2);
   }
 
   const [command, args] = task;
-  return new Promise((resolveExitCode) => {
+  return new Promise((resolveResult) => {
     const invocation = spawnInvocation(command, args);
     const child = spawn(invocation.command, invocation.args, {
       cwd: REPOSITORY_ROOT,
       shell: false,
-      stdio: "inherit",
+      stdio: capture ? ["ignore", "pipe", "pipe"] : "inherit",
     });
 
+    const chunks = [];
+    if (capture) {
+      child.stdout?.on("data", (chunk) => chunks.push(chunk));
+      child.stderr?.on("data", (chunk) => chunks.push(chunk));
+    }
+
     child.once("error", (error) => {
-      console.error(`Failed to start ${taskName}: ${error.message}`);
-      resolveExitCode(1);
+      const message = `Failed to start ${taskName}: ${error.message}\n`;
+      if (capture) {
+        chunks.push(Buffer.from(message));
+        resolveResult({ taskName, exitCode: 1, output: Buffer.concat(chunks).toString("utf8") });
+      } else {
+        process.stderr.write(message);
+        resolveResult(1);
+      }
     });
     child.once("exit", (code, signal) => {
-      resolveExitCode(signal === null ? (code ?? 1) : 1);
+      const exitCode = signal === null ? (code ?? 1) : 1;
+      if (capture) {
+        resolveResult({ taskName, exitCode, output: Buffer.concat(chunks).toString("utf8") });
+      } else {
+        resolveResult(exitCode);
+      }
     });
   });
 }

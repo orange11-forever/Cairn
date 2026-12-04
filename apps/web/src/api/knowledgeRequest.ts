@@ -1,5 +1,54 @@
+import { createCairnClient } from "@cairn/sdk";
+
+import { apiOrigins } from "./config.ts";
 import { ApiError } from "./errors.ts";
 import { parseApiErrorResponse } from "./parseApiErrorResponse.ts";
+
+export function identityApiClient() {
+  return createCairnClient({ baseUrl: apiOrigins.identity });
+}
+
+export function parseJsonPayload(value: unknown): unknown {
+  if (typeof value !== "string") return value;
+  try {
+    return JSON.parse(value) as unknown;
+  } catch {
+    return undefined;
+  }
+}
+
+export async function checkedRequest<T>({
+  signal,
+  context,
+  operation,
+  statuses = [200],
+  validate,
+}: {
+  signal: AbortSignal;
+  context: string;
+  operation: () => Promise<{ data?: unknown; error?: unknown; response: Response }>;
+  statuses?: readonly number[];
+  validate: (value: unknown) => value is T;
+}): Promise<T> {
+  try {
+    signal.throwIfAborted();
+    const { data, error, response } = await operation();
+    signal.throwIfAborted();
+    if (!statuses.includes(response.status)) {
+      throw knowledgeResponseError(parseJsonPayload(error), response, context);
+    }
+    const parsed = parseJsonPayload(data);
+    if (!validate(parsed)) {
+      throw knowledgeContractError(context);
+    }
+    return parsed;
+  } catch (error) {
+    if (signal.aborted) {
+      throw new ApiError("aborted", "请求已被取消", { context, cause: error });
+    }
+    throw knowledgeRequestError(error, context, signal);
+  }
+}
 
 function retryAfterSeconds(response: Response): number | null {
   const value = response.headers.get("Retry-After");

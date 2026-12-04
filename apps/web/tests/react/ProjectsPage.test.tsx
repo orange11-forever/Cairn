@@ -8,7 +8,9 @@ import type { IdentityContext } from "../../src/api/auth.ts";
 import { projectPath } from "../../src/app/projectRoutes.ts";
 import { ToastProvider } from "../../src/components/toast/ToastContext.tsx";
 import { projectKeys, taskKeys } from "../../src/queries/projects.ts";
-import { ProjectCreatePage, ProjectTasksPage, ProjectsPage } from "../../src/pages/ProjectsPage.tsx";
+import { ProjectCreatePage } from "../../src/pages/ProjectCreatePage.tsx";
+import { ProjectTasksPage } from "../../src/pages/ProjectTasksPage.tsx";
+import { ProjectsPage } from "../../src/pages/ProjectsPage.tsx";
 import {
   SessionProvider,
   useSession,

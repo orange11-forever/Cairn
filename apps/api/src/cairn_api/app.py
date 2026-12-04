@@ -110,6 +110,7 @@ def create_app(
     embedding_client: SearchEmbeddingClient | None = None,
     answer_provider: AnswerProvider | None = None,
     registration_mail_sender: RegistrationMailSender | None = None,
+    desktop_workspace: DesktopWorkspace | None = None,
 ) -> FastAPI:
     current_settings = settings or Settings()
     current_database = database or Database(current_settings.database_url)
@@ -203,7 +204,7 @@ def create_app(
     application.state.embedding_client = embedding_client
     application.state.answer_provider = answer_provider
     application.state.answer_models = {}
-    application.state.desktop_workspace = None
+    application.state.desktop_workspace = desktop_workspace
 
     @application.middleware("http")
     async def protect_oauth_responses(  # pyright: ignore[reportUnusedFunction]

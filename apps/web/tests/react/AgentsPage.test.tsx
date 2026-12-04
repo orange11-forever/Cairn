@@ -7,18 +7,19 @@ import { afterEach, expect, test, vi } from "vitest";
 import { AppRoutes } from "../../src/app/AppRoutes.tsx";
 import { SessionProvider } from "../../src/session/SessionContext.tsx";
 import { ThemeProvider } from "../../src/theme/ThemeContext.tsx";
+import { makeIdentity, stubMatchMedia } from "./helpers.ts";
 
 const projectId = "00000000-0000-4000-8000-000000000010";
 const firstId = "00000000-0000-4000-8000-000000000011";
 const secondId = "00000000-0000-4000-8000-000000000012";
-const identity = {
+const identity = makeIdentity({
   user: { id: "00000000-0000-4000-8000-000000001001", email: "test@example.com", displayName: "测试账号" },
   organization: { id: "00000000-0000-4000-8000-000000002001", slug: "test", name: "测试组织" },
-  membership: { id: "00000000-0000-4000-8000-000000003001", role: "owner" as const }, csrfToken: "csrf-test",
-};
+  csrfToken: "csrf-test",
+});
 
 function mount(module: "knowledge" | "agents" = "agents", denied = false) {
-  vi.stubGlobal("matchMedia", (query: string) => ({ matches: query.includes("prefers-reduced-motion"), addEventListener: vi.fn(), removeEventListener: vi.fn() }));
+  stubMatchMedia(true);
   const project = { id: projectId, name: "智能体验收项目", description: null, createdAt: "2026-11-07T00:00:00Z", updatedAt: "2026-11-07T00:00:00Z" };
   const profiles = [{ id: firstId, name: "岑宁", instructions: "先核对资料", modelId: "fast" as string | null, enabledSkillIds: [] as string[], avatarDataUrl: null, revision: 1 }];
   let active = profiles[0]!;

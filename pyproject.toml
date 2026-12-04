@@ -22,6 +22,9 @@ markers = [
 line-length = 100
 target-version = "py312"
 
+[tool.ruff.lint]
+extend-select = ["I", "B", "UP"]
+
 [tool.pyright]
 include = ["apps/api/src", "apps/api/tests", "apps/worker/src", "apps/worker/tests"]
 pythonVersion = "3.12"

@@ -5,6 +5,7 @@ import test from "node:test";
 import { join } from "node:path";
 
 import { taskInvocation } from "../../../../scripts/run-task.mjs";
+import { planTaskBatches } from "../../../../scripts/run-tasks.mjs";
 
 const REPOSITORY_ROOT = join(import.meta.dirname, "../../../..");
 const APPROVED_SCRIPTS = [
@@ -120,7 +121,41 @@ test("worker tasks use exact uv package invocations", () => {
   ]);
   assert.deepEqual(taskInvocation("typecheck:worker", "linux"), [
     "uv",
-    ["run", "--package", "cairn-worker", "pyright"],
+    ["run", "--package", "cairn-worker", "pyright", "apps/worker/src", "apps/worker/tests"],
+  ]);
+  assert.deepEqual(taskInvocation("typecheck:api", "linux"), [
+    "uv",
+    ["run", "--package", "cairn-api", "pyright", "apps/api/src", "apps/api/tests"],
+  ]);
+});
+
+test("multi-task runner batches static checks and unit suites ahead of exclusive stages", () => {
+  assert.deepEqual(
+    planTaskBatches([
+      "test:sdk",
+      "typecheck:sdk",
+      "test:web",
+      "lint:api",
+      "test:api",
+      "typecheck:api",
+      "verify:core",
+    ]),
+    [
+      {
+        parallel: true,
+        maxConcurrency: 4,
+        tasks: ["test:sdk", "typecheck:sdk", "lint:api", "typecheck:api"],
+      },
+      {
+        parallel: true,
+        maxConcurrency: 3,
+        tasks: ["test:web", "test:api"],
+      },
+      { parallel: false, maxConcurrency: 1, tasks: ["verify:core"] },
+    ],
+  );
+  assert.deepEqual(planTaskBatches(["verify:core"]), [
+    { parallel: false, maxConcurrency: 1, tasks: ["verify:core"] },
   ]);
 });
 
