@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from threading import Event
 from time import monotonic, sleep
+from typing import Any
 from unittest.mock import patch
 from uuid import UUID, uuid4
 
@@ -171,10 +172,10 @@ def test_patch_and_history_authorization_conflict_failure_and_method_contracts(
         _contract(client.get(_path(project_id, a) + "/syncs"), 401, "session_invalid")
 
 
-def test_lifecycle_openapi_declares_runtime_methods_and_schemas() -> None:
-    from cairn_api.app import create_app
-
-    schema = create_app().openapi()
+def test_lifecycle_openapi_declares_runtime_methods_and_schemas(
+    default_openapi_schema: dict[str, Any],
+) -> None:
+    schema = default_openapi_schema
     path = "/api/v1/projects/{project_id}/knowledge/sources/{source_id}"
     sync_path = path + "/syncs"
     assert set(schema["paths"][path]) == {"get", "patch", "delete"}

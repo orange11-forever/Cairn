@@ -1026,7 +1026,7 @@ def test_embedding_vectors_are_flushed_and_released_one_provider_batch_at_a_time
 def test_later_embedding_batch_failure_rolls_back_an_already_flushed_batch(
     migrated_engine: Engine,
 ) -> None:
-    """Break caught: batch-local flushes are provisional until atomic publication commits."""
+    """Break caught: embedding failures must finish before chunk/embedding writes begin."""
     seed = _seed(migrated_engine)
     flushed_batch_sizes: list[int] = []
 
@@ -1052,7 +1052,7 @@ def test_later_embedding_batch_failure_rolls_back_an_already_flushed_batch(
     finally:
         event.remove(Session, "before_flush", record_flush)
 
-    assert flushed_batch_sizes == [2]
+    assert flushed_batch_sizes == []
     with Session(migrated_engine) as session:
         job = session.get(IngestionJob, seed.job_id)
         assert job is not None and job.status == IngestionJobStatus.QUEUED
@@ -1072,18 +1072,19 @@ def test_later_embedding_batch_failure_rolls_back_an_already_flushed_batch(
 @pytest.mark.parametrize(
     ("retry_after", "expected_delay"),
     [
-        ("172800", timedelta(days=2)),
-        ("86399999913600", None),
-        ("86400000000000", None),
+        ("120", timedelta(seconds=120)),
+        ("3600", timedelta(seconds=3600)),
+        ("172800", timedelta(seconds=3600)),
+        ("86400000000000", timedelta(seconds=3600)),
     ],
-    ids=["exact-two-days", "near-timedelta-max", "over-timedelta-max"],
+    ids=["within-cap", "at-cap", "over-cap", "over-timedelta-max"],
 )
 def test_provider_retry_after_is_preserved_or_saturated_by_end_to_end_rescheduling(
     migrated_engine: Engine,
     retry_after: str,
-    expected_delay: timedelta | None,
+    expected_delay: timedelta,
 ) -> None:
-    """Break caught: scheduling preserves valid delays and saturates only datetime overflow."""
+    """Break caught: scheduling honors valid Retry-After delays and caps excessive values at 3600s."""
     seed = _seed(migrated_engine)
     headers = HTTPMessage()
     headers["Retry-After"] = retry_after
@@ -1129,12 +1130,7 @@ def test_provider_retry_after_is_preserved_or_saturated_by_end_to_end_rescheduli
             select(IngestionJobAttempt).where(IngestionJobAttempt.job_id == seed.job_id)
         )
         assert job is not None and job.status == IngestionJobStatus.QUEUED
-        expected = (
-            seed.now + expected_delay
-            if expected_delay is not None
-            else datetime.max.replace(tzinfo=seed.now.tzinfo)
-        )
-        assert job.next_attempt_at == expected
+        assert job.next_attempt_at == seed.now + expected_delay
         assert attempt is not None and attempt.status == IngestionJobAttemptStatus.FAILED
         assert attempt.error_code == "embedding_unavailable"
 

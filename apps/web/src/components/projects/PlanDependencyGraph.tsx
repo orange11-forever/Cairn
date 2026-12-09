@@ -6,11 +6,18 @@ export function PlanDependencyGraph({ tasks, selectedId, onSelect }: {
 }) {
   const arrowId = useId();
   const levels = new Map<string, number>();
+  const visiting = new Set<string>();
   const byId = new Map(tasks.map(task => [task.id, task]));
   function level(id: string): number {
-    if (levels.has(id)) return levels.get(id)!;
-    const predecessors = byId.get(id)!.dependsOn;
+    const cached = levels.get(id);
+    if (cached !== undefined) return cached;
+    if (visiting.has(id)) return 0;
+    const task = byId.get(id);
+    if (!task) return 0;
+    visiting.add(id);
+    const predecessors = task.dependsOn.filter(dep => byId.has(dep) && !visiting.has(dep));
     const value = predecessors.length ? Math.max(...predecessors.map(level)) + 1 : 0;
+    visiting.delete(id);
     levels.set(id, value);
     return value;
   }
@@ -22,14 +29,17 @@ export function PlanDependencyGraph({ tasks, selectedId, onSelect }: {
     return {task, x: 16 + column * 248, y: 16 + row * 112};
   });
   const positions = new Map(nodes.map(node => [node.task.id, node]));
-  const width = (Math.max(...levels.values()) + 1) * 248 + 16;
-  const height = Math.max(...rows.values()) * 112 + 16;
+  const maxColumn = levels.size > 0 ? Math.max(0, ...levels.values()) : 0;
+  const maxRows = rows.size > 0 ? Math.max(1, ...rows.values()) : 1;
+  const width = (maxColumn + 1) * 248 + 16;
+  const height = maxRows * 112 + 16;
   return <div className="plan-graph-scroll" tabIndex={0} aria-label="依赖图画布，可横向滚动">
     <svg width={width} height={height} viewBox={`0 0 ${width} ${height}`} role="group" aria-label="规划任务依赖图">
       <defs><marker id={arrowId} viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="currentColor"/></marker></defs>
       <g className="plan-graph-edges" aria-hidden="true">
         {nodes.flatMap(node => node.task.dependsOn.map(id => {
-          const source = positions.get(id)!;
+          const source = positions.get(id);
+          if (!source) return null;
           return <path key={`${id}-${node.task.id}`} d={`M ${source.x + 216} ${source.y + 44} C ${source.x + 232} ${source.y + 44}, ${node.x - 16} ${node.y + 44}, ${node.x - 3} ${node.y + 44}`} markerEnd={`url(#${arrowId})`}/>;
         }))}
       </g>

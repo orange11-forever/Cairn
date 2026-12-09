@@ -20,6 +20,7 @@ from cairn_api.auth.registration_models import (
     RegistrationRateLimit,
 )
 from cairn_api.db.session import Database
+from cairn_api.knowledge.models import SearchRateLimitBucket
 from cairn_api.settings import Settings
 
 
@@ -30,6 +31,7 @@ class CleanupCounts:
     registrations_deleted: int = 0
     password_resets_deleted: int = 0
     registration_rate_limits_deleted: int = 0
+    search_rate_limits_deleted: int = 0
 
 
 def _delete_expired_session_batch(
@@ -66,7 +68,8 @@ def _delete_stale_rate_limit_batch(
     now: datetime,
     batch_size: int,
 ) -> int:
-    window_cutoff = now - RateLimitPolicy("email").window
+    email_cutoff = now - RateLimitPolicy("email").window
+    ip_cutoff = now - RateLimitPolicy("ip").window
     with session_factory() as session, session.begin():
         stale_keys = (
             select(AuthRateLimit.bucket_type, AuthRateLimit.key_digest)
@@ -74,7 +77,16 @@ def _delete_stale_rate_limit_batch(
                 or_(
                     and_(
                         AuthRateLimit.blocked_until.is_(None),
-                        AuthRateLimit.window_started_at <= window_cutoff,
+                        or_(
+                            and_(
+                                AuthRateLimit.bucket_type == "email",
+                                AuthRateLimit.window_started_at <= email_cutoff,
+                            ),
+                            and_(
+                                AuthRateLimit.bucket_type == "ip",
+                                AuthRateLimit.window_started_at <= ip_cutoff,
+                            ),
+                        ),
                     ),
                     and_(
                         AuthRateLimit.blocked_until.is_not(None),
@@ -177,6 +189,30 @@ def _delete_password_reset_batch(
         )
 
 
+def _delete_search_rate_limit_batch(
+    session_factory: sessionmaker[Session],
+    *,
+    now: datetime,
+    batch_size: int,
+) -> int:
+    with session_factory() as session, session.begin():
+        stale = (
+            select(SearchRateLimitBucket.id)
+            .where(SearchRateLimitBucket.window_expires_at < now)
+            .order_by(SearchRateLimitBucket.window_expires_at, SearchRateLimitBucket.id)
+            .limit(batch_size)
+            .with_for_update(skip_locked=True)
+            .cte("stale_search_rate_limit_buckets")
+        )
+        return len(
+            session.execute(
+                delete(SearchRateLimitBucket)
+                .where(SearchRateLimitBucket.id.in_(select(stale.c.id)))
+                .returning(SearchRateLimitBucket.id)
+            ).all()
+        )
+
+
 def _delete_in_batches(
     delete_batch: Callable[[], int],
     *,
@@ -235,12 +271,19 @@ def cleanup_auth_state(
         ),
         batch_size=batch_size,
     )
+    search_rate_limits_deleted = _delete_in_batches(
+        lambda: _delete_search_rate_limit_batch(
+            session_factory, now=current_time, batch_size=batch_size
+        ),
+        batch_size=batch_size,
+    )
     return CleanupCounts(
         registrations_deleted=registrations_deleted,
         registration_rate_limits_deleted=registration_rate_limits_deleted,
         password_resets_deleted=password_resets_deleted,
         sessions_deleted=sessions_deleted,
         rate_limits_deleted=rate_limits_deleted,
+        search_rate_limits_deleted=search_rate_limits_deleted,
     )
 
 
@@ -263,5 +306,6 @@ def run_auth_cleanup() -> int:
         f"registrations_deleted={counts.registrations_deleted} "
         f"registration_rate_limits_deleted={counts.registration_rate_limits_deleted}"
         f" password_resets_deleted={counts.password_resets_deleted}"
+        f" search_rate_limits_deleted={counts.search_rate_limits_deleted}"
     )
     return 0

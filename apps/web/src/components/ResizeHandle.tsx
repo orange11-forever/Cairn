@@ -16,9 +16,11 @@ interface Props {
 export function ResizeHandle({ axis, label, pane, min, max, onResize, onReset, direction = 1, className = "", hidden }: Props) {
   const handle = useRef<HTMLDivElement>(null);
   const drag = useRef<{ id: number; origin: number; size: number } | null>(null);
+  const maxRef = useRef(max);
+  maxRef.current = max;
   const [dragging, setDragging] = useState(false);
   const [metrics, setMetrics] = useState({ now: min, max: min });
-  const bounds = () => Math.max(min, max());
+  const bounds = () => Math.max(min, maxRef.current());
   const measured = () => {
     const rect = pane.current?.getBoundingClientRect();
     return Math.round((axis === "x" ? rect?.width : rect?.height) ?? min);
@@ -37,7 +39,7 @@ export function ResizeHandle({ axis, label, pane, min, max, onResize, onReset, d
     observer.observe(element);
     if (element.parentElement) observer.observe(element.parentElement);
     return () => observer.disconnect();
-  }, [pane, axis, min, max]);
+  }, [pane, axis, min]);
 
   function resize(value: number) {
     const ceiling = bounds();

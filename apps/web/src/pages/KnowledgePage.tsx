@@ -15,7 +15,7 @@ import { type KnowledgeCitationReference } from "../components/knowledge/Knowled
 import { KnowledgeSearch } from "../components/knowledge/KnowledgeSearch.tsx";
 import { KnowledgeAnswers } from "../components/knowledge/KnowledgeAnswers.tsx";
 import { KnowledgeConversations } from "../components/knowledge/KnowledgeConversations.tsx";
-import { useProjectConversations } from "../components/knowledge/ProjectConversationsContext.tsx";
+import { useHasProjectConversations } from "../components/knowledge/ProjectConversationsContext.tsx";
 import { KnowledgeDocument } from "../components/knowledge/KnowledgeDocument.tsx";
 import { KnowledgeUploadBatch } from "../components/knowledge/KnowledgeUploadBatch.tsx";
 import { WorkspaceHeader } from "../components/WorkspaceHeader.tsx";
@@ -149,7 +149,7 @@ function KnowledgeWorkspaceContent({
   signal: AbortSignal;
   onSearchAccessUnavailable(error: ApiError): void;
 }) {
-  const conversations = useProjectConversations();
+  const hasConversations = useHasProjectConversations();
   const queryClient = useQueryClient();
   const project = useProjectQuery(organizationId, projectId, signal);
   const resources = useKnowledgeResourcesQuery(
@@ -465,7 +465,7 @@ function KnowledgeWorkspaceContent({
 
       {!accessUnavailable && resources.data !== undefined ? <div className="knowledge-workbench" ref={workbench} style={{ "--knowledge-chat-size": chatWidth === null ? undefined : `${chatWidth}px`, "--knowledge-explorer-size": explorerWidth === null ? undefined : `${explorerWidth}px` } as CSSProperties} data-mobile-pane={mobilePane} data-explorer-open={compact || explorerOpen} data-assistant-open={compact || assistantOpen} data-content-open={compact || contentOpen}>
         <aside id="knowledge-assistant-panel" className="knowledge-assistant" ref={assistantPane} aria-label="岑宁问答面板" hidden={compact ? mobilePane !== "assistant" : !assistantOpen}>
-          {conversations !== null ? <KnowledgeConversations organizationId={organizationId} projectId={projectId}
+          {hasConversations ? <KnowledgeConversations organizationId={organizationId} projectId={projectId}
             sessionSignal={signal} onAccessUnavailable={onSearchAccessUnavailable} resourceDeletion={resourceDeletion}
             projectName={project.data.name} onOpenCitation={(citation) => void openSelection({ kind: "citation", citation })} /> : <KnowledgeAnswers key={`answers:${organizationId}:${projectId}`}
             organizationId={organizationId} projectId={projectId} csrfToken={csrfToken}

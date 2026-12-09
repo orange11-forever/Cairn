@@ -7,11 +7,11 @@ import json
 import os
 import shutil
 import tempfile
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path, PurePosixPath
-from typing import BinaryIO
+from typing import BinaryIO, cast
 from urllib.parse import quote, urlencode
 
 from cairn_api.knowledge.media import ARCHIVE_MAX_BYTES
@@ -24,6 +24,8 @@ from cairn_api.knowledge.object_store import (
 )
 from fastapi import APIRouter, HTTPException, Request, Response
 from starlette.responses import FileResponse
+
+UPLOAD_SPOOL_MAX_BYTES = 8 * 1024 * 1024
 
 
 class ObjectExists(ObjectStoreError):
@@ -45,6 +47,7 @@ class LocalObjectStore:
     ) -> None:
         self.root = root.resolve()
         self.root.mkdir(parents=True, exist_ok=True)
+        self._staging = self.root / ".staging"
         self.origin = origin.rstrip("/")
         self._key = signing_key
         self._now = now or (lambda: datetime.now(UTC))
@@ -75,9 +78,8 @@ class LocalObjectStore:
         target = self._directory(object_key)
         if size_bytes < 0 or size_bytes > ARCHIVE_MAX_BYTES:
             raise InvalidObject("object size exceeds desktop storage limit")
-        staging_root = self.root / ".staging"
-        staging_root.mkdir(exist_ok=True)
-        temporary = Path(tempfile.mkdtemp(dir=staging_root))
+        self._staging.mkdir(parents=True, exist_ok=True)
+        temporary = Path(tempfile.mkdtemp(dir=self._staging))
         try:
             digest = hashlib.sha256()
             size = 0
@@ -117,24 +119,28 @@ class LocalObjectStore:
     def stat(self, *, object_key: str) -> ObjectStat:
         directory = self._directory(object_key)
         try:
-            metadata = json.loads((directory / "metadata.json").read_text(encoding="utf-8"))
+            raw_metadata: object = json.loads((directory / "metadata.json").read_text(encoding="utf-8"))
             size = (directory / "body").stat().st_size
+            if not isinstance(raw_metadata, dict):
+                raise ObjectStoreUnavailable("desktop object metadata is invalid")
+            metadata = cast(dict[object, object], raw_metadata)
+            content_type = metadata.get("contentType")
+            sha256 = metadata.get("sha256")
             if (
-                not isinstance(metadata, dict)
-                or metadata.get("size") != size
-                or not isinstance(metadata.get("contentType"), str)
-                or not isinstance(metadata.get("sha256"), str)
-                or len(metadata["sha256"]) != 64
+                metadata.get("size") != size
+                or not isinstance(content_type, str)
+                or not isinstance(sha256, str)
+                or len(sha256) != 64
             ):
                 raise ObjectStoreUnavailable("desktop object metadata is invalid")
-            return ObjectStat(size, metadata["contentType"], metadata["sha256"])
+            return ObjectStat(size, content_type, sha256)
         except FileNotFoundError as error:
             raise ObjectNotFound() from error
         except (OSError, ValueError) as error:
             raise ObjectStoreUnavailable("cannot read desktop object metadata") from error
 
     @contextmanager
-    def open_object(self, *, object_key: str) -> Iterator[BinaryIO]:
+    def open_object(self, *, object_key: str) -> Generator[BinaryIO]:
         try:
             with (self._directory(object_key) / "body").open("rb") as source:
                 yield source
@@ -220,7 +226,9 @@ class LocalObjectStore:
         router = APIRouter(include_in_schema=False)
 
         @router.put("/desktop/objects/{key:path}")
-        async def upload(key: str, request: Request) -> Response:
+        async def upload(  # pyright: ignore[reportUnusedFunction]
+            key: str, request: Request
+        ) -> Response:
             parameters = self._authorize(request, key)
             checksum = parameters.get("checksum", "")
             content_type = parameters.get("contentType", "")
@@ -234,7 +242,13 @@ class LocalObjectStore:
                 or request.headers.get("x-amz-checksum-sha256") != checksum_header
             ):
                 raise HTTPException(422, "upload headers do not match signed intent")
-            with tempfile.SpooledTemporaryFile(max_size=8 * 1024 * 1024) as source:
+            try:
+                self._staging.mkdir(parents=True, exist_ok=True)
+            except OSError:
+                raise HTTPException(503, "desktop object storage is unavailable") from None
+            with tempfile.SpooledTemporaryFile(
+                max_size=UPLOAD_SPOOL_MAX_BYTES, dir=cast(str, self._staging)
+            ) as source:
                 size = 0
                 async for chunk in request.stream():
                     size += len(chunk)
@@ -245,7 +259,7 @@ class LocalObjectStore:
                 try:
                     self.put_object(
                         object_key=key,
-                        source=source,
+                        source=cast(BinaryIO, source),
                         size_bytes=size,
                         content_type=content_type,
                         checksum_sha256=checksum,
@@ -259,7 +273,9 @@ class LocalObjectStore:
             return Response(headers={"ETag": f'"{checksum}"', "Cache-Control": "private, no-store"})
 
         @router.get("/desktop/objects/{key:path}")
-        def download(key: str, request: Request) -> FileResponse:
+        def download(  # pyright: ignore[reportUnusedFunction]
+            key: str, request: Request
+        ) -> FileResponse:
             parameters = self._authorize(request, key)
             try:
                 self.stat(object_key=key)

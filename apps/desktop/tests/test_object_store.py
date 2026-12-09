@@ -118,3 +118,47 @@ def test_wrong_checksum_and_missing_immutable_header_reject_http_upload(tmp_path
         assert client.put(intent.url, content=b"expected", headers=headers).status_code == 422
     with pytest.raises(ObjectNotFound):
         store.stat(object_key="org/item")
+
+
+def test_http_upload_spools_large_payloads_inside_staging_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import tempfile
+
+    from cairn_desktop import object_store
+
+    monkeypatch.setattr(object_store, "UPLOAD_SPOOL_MAX_BYTES", 16)
+    seen: list[tuple[Path | None, bool]] = []
+    real_spooled = tempfile.SpooledTemporaryFile
+
+    class TrackingSpooledTemporaryFile:
+        def __init__(self, *args, **kwargs):
+            self._dir = kwargs.get("dir")
+            self._inner = real_spooled(*args, **kwargs)
+
+        def __enter__(self):
+            return self._inner.__enter__()
+
+        def __exit__(self, *exc):
+            seen.append((self._dir, bool(self._inner._rolled)))
+            return self._inner.__exit__(*exc)
+
+    monkeypatch.setattr(tempfile, "SpooledTemporaryFile", TrackingSpooledTemporaryFile)
+    store = object_store.LocalObjectStore(tmp_path, "http://testserver", b"test signing key")
+    app = FastAPI()
+    app.include_router(store.router())
+    content = b"0123456789abcdef" * 8
+    intent = store.presign_put(
+        object_key="org/project/large",
+        content_type="application/octet-stream",
+        checksum_sha256=hashlib.sha256(content).hexdigest(),
+        expires_in=timedelta(minutes=5),
+    )
+    with TestClient(app) as client:
+        response = client.put(intent.url, content=content, headers=intent.headers)
+        assert response.status_code == 200, response.text
+    assert seen == [(store.root / ".staging", True)]
+    assert (store.root / ".staging").is_dir()
+    assert list((store.root / ".staging").iterdir()) == []
+    with store.open_object(object_key="org/project/large") as source:
+        assert source.read() == content

@@ -5,6 +5,7 @@ import {
 } from "@cairn/sdk";
 
 import type { PreparedKnowledgeFile } from "../lib/knowledgeUpload.ts";
+import { isDesktopHost } from "../lib/desktopHost.ts";
 import { apiOrigins } from "./config.ts";
 import { ApiError } from "./errors.ts";
 import {
@@ -46,10 +47,21 @@ export function putKnowledgeObject({
     }
 
     try {
-      const instructionOrigin = new URL(instruction.url, window.location.href).origin;
-      if (instructionOrigin === window.location.origin) {
+      const parsedUrl = new URL(instruction.url, window.location.href);
+      if (parsedUrl.protocol !== "https:" && parsedUrl.protocol !== "http:") {
         reject(networkError());
         return;
+      }
+      const allowDesktopLocal =
+        isDesktopHost() &&
+        parsedUrl.origin === window.location.origin &&
+        parsedUrl.pathname.startsWith("/desktop/objects/");
+      if (!allowDesktopLocal) {
+        const identityOrigin = new URL(apiOrigins.identity, window.location.href).origin;
+        if (parsedUrl.origin === window.location.origin || parsedUrl.origin === identityOrigin) {
+          reject(networkError());
+          return;
+        }
       }
     } catch {
       reject(networkError());

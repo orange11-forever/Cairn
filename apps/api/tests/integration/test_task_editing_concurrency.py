@@ -259,9 +259,11 @@ def test_waiting_edit_revalidates_actor_and_target_before_commit(
         )
 
 
-def test_opposite_assignments_in_two_projects_serialize_and_finish(
-    database: Database, migrated_engine: Engine
+def test_opposite_assignments_in_two_projects_run_concurrently_without_deadlock(
+    database: Database,
 ) -> None:
+    from threading import Barrier
+
     from cairn_api.auth.models import User
     from cairn_api.auth.schemas import UserResponse
     from cairn_api.authorization.types import MembershipRole
@@ -284,21 +286,19 @@ def test_opposite_assignments_in_two_projects_serialize_and_finish(
         )
     project_a, [task_a] = _create_project_with_tasks(database, first, "Assign A")
     project_b, [task_b] = _create_project_with_tasks(database, second, "Assign B")
-    gate = LockGate()
+    barrier = Barrier(2)
 
-    class GatedService(ProjectService):
-        def _lock_organization(self, identity: IdentityContextResponse) -> None:
-            role = gate.before_locked_read(self._session)
-            super()._lock_organization(identity)
-            gate.after_locked_read(role)
+    class ConcurrentService(ProjectService):
+        def _require_active_actor(self, identity: IdentityContextResponse) -> None:
+            super()._require_active_actor(identity)
+            barrier.wait(timeout=WAIT_SECONDS)
 
     def assign(
         role: WorkerRole, identity: IdentityContextResponse, task_id: UUID, target: UUID
     ) -> TaskResponse:
         with database.session_factory() as session:
             install_race_session_deadlines(session)
-            gate.register(session, role)
-            return GatedService(session).update_task(
+            return ConcurrentService(session).update_task(
                 identity=identity,
                 task_id=task_id,
                 payload=TaskUpdateRequest.model_validate(
@@ -309,15 +309,11 @@ def test_opposite_assignments_in_two_projects_serialize_and_finish(
 
     with ThreadPoolExecutor(max_workers=2) as executor:
         try:
-            holder = executor.submit(assign, "holder", first, task_a, second.user.id)
-            assert gate.holder_locked.wait(WAIT_SECONDS)
-            waiter = executor.submit(assign, "waiter", second, task_b, first.user.id)
-            assert gate.waiter_entered.wait(WAIT_SECONDS)
-            assert_waiting_on_lock(migrated_engine, gate)
-            gate.release_holder.set()
-            results = [holder.result(FUTURE_SECONDS), waiter.result(FUTURE_SECONDS)]
+            one = executor.submit(assign, "holder", first, task_a, second.user.id)
+            two = executor.submit(assign, "waiter", second, task_b, first.user.id)
+            results = [one.result(FUTURE_SECONDS), two.result(FUTURE_SECONDS)]
         finally:
-            gate.release_holder.set()
+            barrier.abort()
     assert [result.revision for result in results] == [2, 2]
     assert [result.assignee_user_id for result in results] == [second.user.id, first.user.id]
     with database.session_factory() as session:
@@ -334,8 +330,8 @@ def test_opposite_assignments_in_two_projects_serialize_and_finish(
         )
 
 
-def test_dependency_read_waits_for_project_and_observes_committed_edge(
-    database: Database, migrated_engine: Engine
+def test_dependency_read_does_not_block_on_project_write_lock(
+    database: Database,
 ) -> None:
     from cairn_api.projects.models import TaskDependency
 
@@ -343,42 +339,18 @@ def test_dependency_read_waits_for_project_and_observes_committed_edge(
     project_id, [predecessor_id, successor_id] = _create_project_with_tasks(
         database, identity, "Predecessor", "Successor"
     )
-    gate = LockGate()
-
-    class ReadPolicy(AuthorizationPolicy):
-        def __init__(self, session: Session) -> None:
-            super().__init__(session)
-            self.session = session
-
-        def find_project(
-            self,
-            identity: IdentityContextResponse,
-            project_id: UUID,
-            required: ProjectPermission,
-            *,
-            for_update: bool = False,
-        ) -> Project | None:
-            if for_update:
-                gate.before_locked_read(self.session)
-            return super().find_project(identity, project_id, required, for_update=for_update)
 
     def read():
         with database.session_factory() as session:
             install_race_session_deadlines(session)
-            gate.register(session, "waiter")
-            return ProjectService(session, ReadPolicy(session)).list_dependencies(
+            return ProjectService(session).list_dependencies(
                 identity=identity, task_id=successor_id, cursor=None, limit=50
             )
 
     with ThreadPoolExecutor(max_workers=1) as executor:
         with database.session_factory.begin() as holder:
             install_race_session_deadlines(holder)
-            gate.register(holder, "holder")
-            gate.before_locked_read(holder)
             holder.scalar(select(Project.id).where(Project.id == project_id).with_for_update())
-            waiting = executor.submit(read)
-            assert gate.waiter_entered.wait(WAIT_SECONDS)
-            assert_waiting_on_lock(migrated_engine, gate)
             holder.add(
                 TaskDependency(
                     org_id=identity.organization.id,
@@ -387,8 +359,10 @@ def test_dependency_read_waits_for_project_and_observes_committed_edge(
                     successor_task_id=successor_id,
                 )
             )
-        page = waiting.result(FUTURE_SECONDS)
-    assert len(page.items) == 1 and page.items[0].predecessor_task_id == predecessor_id
+            during = executor.submit(read).result(FUTURE_SECONDS)
+        assert during.items == []
+    after = read()
+    assert len(after.items) == 1 and after.items[0].predecessor_task_id == predecessor_id
 
 
 def test_two_organizations_opposite_global_user_validation_locks_are_compatible(

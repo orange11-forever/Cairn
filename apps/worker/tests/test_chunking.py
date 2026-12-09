@@ -4,7 +4,7 @@ from typing import cast
 
 import cairn_worker.chunking as chunking_module
 import pytest
-from cairn_api.knowledge.schemas import TextLocator
+from cairn_api.knowledge.schemas import PdfLocator, TextLocator
 from cairn_worker.chunking import (
     ChunkDraft,
     ChunkingConfig,
@@ -429,3 +429,129 @@ def test_fixed_seed_mixed_text_always_produces_stable_bounded_drafts() -> None:
         assert all(chunk.normalized_text for chunk in first)
         assert all(len(chunk.text) <= 12 for chunk in first)
         assert all(chunk.locator is locator for chunk in first)
+
+
+def test_cjk_paragraph_breaks_at_sentence_and_clause_boundaries() -> None:
+    """Break caught: unspaced Chinese prose must prefer sentence boundaries over mid-word cuts."""
+    locator = TextLocator(type="text", headingPath=[], lineStart=1, lineEnd=1)
+    sentence_text = (
+        "第一句系统架构设计方案已经评审通过。"
+        "第二句检索排序策略支持中英文混合，并且保持稳定。"
+        "第三句生产发布计划定于下周执行。"
+    )
+    sentence_chunks = build_chunks(
+        [ParsedBlock(kind=BlockKind.TEXT, text=sentence_text, locator=locator)],
+        ChunkingConfig(max_codepoints=36, overlap_codepoints=6),
+    )
+
+    assert len(sentence_chunks) >= 2
+    assert sentence_chunks[0].text == "第一句系统架构设计方案已经评审通过。"
+    assert all(len(chunk.text) <= 36 for chunk in sentence_chunks)
+    assert sentence_chunks[-1].text.endswith("第三句生产发布计划定于下周执行。")
+
+    clause_text = "配置向量检索参数与混合召回权重，然后验证中文长文档切分效果、并检查索引稳定性"
+    clause_chunks = build_chunks(
+        [ParsedBlock(kind=BlockKind.TEXT, text=clause_text, locator=locator)],
+        ChunkingConfig(max_codepoints=28, overlap_codepoints=4),
+    )
+
+    assert clause_chunks[0].text == "配置向量检索参数与混合召回权重，"
+    assert all(len(chunk.text) <= 28 for chunk in clause_chunks)
+
+
+def test_mixed_cjk_english_ignores_early_separators_to_avoid_sliver_chunks() -> None:
+    """Break caught: an early space or newline must not snap back to produce sliver chunks."""
+    locator = TextLocator(type="text", headingPath=[], lineStart=1, lineEnd=2)
+    mixed_text = (
+        "API 网关\n"
+        + "这是一段连续的中文技术说明文档用于验证混合文本切分不会回退到窗口前半段的分隔符导致产生极短碎片"
+    )
+    config = ChunkingConfig(max_codepoints=40, overlap_codepoints=6)
+
+    chunks = build_chunks(
+        [ParsedBlock(kind=BlockKind.TEXT, text=mixed_text, locator=locator)],
+        config,
+    )
+
+    assert len(chunks[0].text) == 40
+    assert chunks[0].text.startswith("API 网关\n这是")
+    assert len(chunks) <= 3
+
+
+def test_overlap_start_avoids_mid_word_english_starts_within_slack() -> None:
+    """Break caught: large overlaps should avoid starting follow-up chunks mid-English-word."""
+    locator = TextLocator(type="text", headingPath=[], lineStart=1, lineEnd=1)
+    text = (
+        "Introductory paragraph describing distributed indexing configuration "
+        "pipelines and deterministic worker lease recovery across nodes."
+    )
+    chunks = build_chunks(
+        [ParsedBlock(kind=BlockKind.TEXT, text=text, locator=locator)],
+        ChunkingConfig(max_codepoints=72, overlap_codepoints=24),
+    )
+
+    assert len(chunks) >= 2
+    assert chunks[0].text == "Introductory paragraph describing distributed indexing configuration"
+    assert chunks[1].text.startswith("indexing configuration ")
+    assert not chunks[1].text.startswith("d indexing")
+
+
+def test_ascii_sentence_punctuation_prefers_sentence_end_without_splitting_decimals() -> None:
+    """Break caught: ASCII sentence endings split cleanly while decimals/versions stay intact."""
+    locator = TextLocator(type="text", headingPath=[], lineStart=1, lineEnd=1)
+    prose = "Release v1.2.3 passed checks. Next rollout stage begins tomorrow morning."
+    chunks = build_chunks(
+        [ParsedBlock(kind=BlockKind.TEXT, text=prose, locator=locator)],
+        ChunkingConfig(max_codepoints=48, overlap_codepoints=6),
+    )
+
+    assert chunks[0].text == "Release v1.2.3 passed checks."
+    assert "v1.2.3" in chunks[0].text
+
+
+def test_split_plain_text_narrows_text_locator_line_ranges_accurately() -> None:
+    """Break caught: split plain-text chunks must narrow lineStart/lineEnd instead of 1..EOF."""
+    source = (
+        "\n"
+        "Line 2: alpha beta gamma\n"
+        "Line 3: delta epsilon zeta\n"
+        "\n"
+        "Line 5: eta theta iota\n"
+        "Line 6: kappa lambda mu\n"
+        "Line 7: nu xi omicron\n"
+    )
+    blocks = ParserRegistry().for_media_type("text/plain").parse(BytesIO(source.encode()))
+    assert len(blocks) == 1
+    assert blocks[0].locator == TextLocator(type="text", headingPath=[], lineStart=2, lineEnd=7)
+
+    chunks = build_chunks(
+        blocks,
+        ChunkingConfig(max_codepoints=55, overlap_codepoints=0),
+    )
+
+    assert len(chunks) == 3
+    assert [chunk.text for chunk in chunks] == [
+        "Line 2: alpha beta gamma\nLine 3: delta epsilon zeta",
+        "Line 5: eta theta iota\nLine 6: kappa lambda mu",
+        "Line 7: nu xi omicron",
+    ]
+    assert [chunk.locator for chunk in chunks] == [
+        TextLocator(type="text", headingPath=[], lineStart=2, lineEnd=3),
+        TextLocator(type="text", headingPath=[], lineStart=5, lineEnd=6),
+        TextLocator(type="text", headingPath=[], lineStart=7, lineEnd=7),
+    ]
+    for chunk in chunks:
+        assert isinstance(chunk.locator, TextLocator)
+        assert 2 <= chunk.locator.line_start <= chunk.locator.line_end <= 7
+
+
+def test_split_non_text_locator_is_preserved_verbatim() -> None:
+    """Break caught: narrowing must apply only to TextLocator and keep PDF locators intact."""
+    pdf_locator = PdfLocator(page=4)
+    chunks = build_chunks(
+        [ParsedBlock(kind=BlockKind.TEXT, text="a\nb\nc\nd\ne\nf\ng", locator=pdf_locator)],
+        ChunkingConfig(max_codepoints=5, overlap_codepoints=0),
+    )
+
+    assert len(chunks) > 1
+    assert all(chunk.locator is pdf_locator for chunk in chunks)

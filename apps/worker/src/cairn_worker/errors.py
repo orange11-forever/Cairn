@@ -50,6 +50,7 @@ PERMANENT_ERROR_CODES = frozenset(
         "unsupported_media_type",
         "upload_checksum_mismatch",
         "upload_media_type_mismatch",
+        "upload_size_mismatch",
     }
 )
 
@@ -93,9 +94,9 @@ class WorkerFailure(Exception):
 
 
 def retry_delay(attempt: int, failure: WorkerFailure) -> timedelta:
-    if attempt < 1 or attempt > len(RETRY_DELAYS):
-        raise ValueError("attempt must identify one of the four automatic retry delays")
-    delay = RETRY_DELAYS[attempt - 1]
+    if attempt < 1:
+        raise ValueError("attempt must be positive")
+    delay = RETRY_DELAYS[min(attempt, len(RETRY_DELAYS)) - 1]
     if failure.retry_after is not None:
         delay = max(delay, failure.retry_after)
     return delay

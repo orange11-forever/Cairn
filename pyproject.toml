@@ -12,6 +12,7 @@ package = false
 members = ["apps/api", "apps/worker"]
 
 [tool.pytest.ini_options]
+pythonpath = ["apps/desktop/src"]
 testpaths = ["apps/api/tests", "apps/worker/tests"]
 addopts = ["--import-mode=importlib"]
 markers = [

@@ -1,10 +1,10 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { MemoryRouter } from 'react-router-dom';
+import { MemoryRouter, useLocation } from 'react-router-dom';
 import { afterEach, expect, test, vi } from 'vitest';
 import { CodingPanel } from '../../src/components/code/CodingPanel.tsx';
-import { SessionProvider } from '../../src/session/SessionContext.tsx';
+import { SessionProvider, useSession } from '../../src/session/SessionContext.tsx';
 import type { CodingRun } from '../../src/api/workspace.ts';
 
 const identity = { user: { id: '00000000-0000-4000-8000-000000001001', email: 'demo@cairn.dev', displayName: '用户' }, organization: { id: '00000000-0000-4000-8000-000000002001', name: 'Cairn', slug: 'cairn' }, membership: { id: '00000000-0000-4000-8000-000000003001', role: 'owner' as const }, csrfToken: 'csrf' };
@@ -134,4 +134,102 @@ test('opening an archived run never offers controls for a different active run w
   expect(screen.queryByRole('button', { name: '批准此命令' })).not.toBeInTheDocument();
   expect(screen.queryByRole('button', { name: '停止执行' })).not.toBeInTheDocument();
   fixture.client.clear();
+});
+
+test('starting a coding run forwards 401 session_invalid to expire the session', async () => {
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+    const request = input as Request;
+    const path = new URL(request.url).pathname;
+    if (path.endsWith('/assistants')) return json({ items: [] });
+    if (path.endsWith('/coding-runs') && request.method === 'GET') return json({ items: [] });
+    return json({ code: 'session_invalid', message: '会话已过期', traceId: 't-401' }, 401);
+  }));
+  function Probe() {
+    const { status, session } = useSession();
+    const location = useLocation();
+    return (
+      <>
+        {session && <CodingPanel projectId={project} workspaceId={'a'.repeat(64)} assistant={assistant} modelName="测试模型" dirty={false} onCompare={() => {}} />}
+        <output data-testid="coding-session">{status}:{location.pathname}</output>
+      </>
+    );
+  }
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  render(
+    <MemoryRouter initialEntries={['/projects/1/code']}>
+      <QueryClientProvider client={client}>
+        <SessionProvider restoredIdentity={identity} sessionApi={{ restore: async () => identity, logout: async () => undefined }}>
+          <Probe />
+        </SessionProvider>
+      </QueryClientProvider>
+    </MemoryRouter>,
+  );
+  fireEvent.change(screen.getByLabelText('交给 Agent 的任务'), { target: { value: '检查 401' } });
+  await userEvent.click(screen.getByLabelText(/允许此 Agent 将读取的源码/));
+  await waitFor(() => expect(screen.getByRole('button', { name: '开始任务' })).toBeEnabled());
+  await userEvent.click(screen.getByRole('button', { name: '开始任务' }));
+  await waitFor(() => expect(screen.getByTestId('coding-session')).toHaveTextContent('anonymous:/login'));
+  client.clear();
+});
+
+test('coding panel links agent configuration to the project agents route and pauses polling while hidden', async () => {
+  const originalVisibility = Object.getOwnPropertyDescriptor(document, 'visibilityState');
+  let visibility: DocumentVisibilityState = 'visible';
+  Object.defineProperty(document, 'visibilityState', {
+    configurable: true,
+    get: () => visibility,
+  });
+  vi.useFakeTimers();
+  let runPolls = 0;
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+    const request = input as Request;
+    const path = new URL(request.url).pathname;
+    if (path.endsWith('/assistants')) return json({ items: [] });
+    if (path.endsWith('/coding-runs')) {
+      runPolls += 1;
+      return json({ items: [] });
+    }
+    return json({});
+  }));
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  try {
+    render(
+      <MemoryRouter>
+        <QueryClientProvider client={client}>
+          <SessionProvider restoredIdentity={identity}>
+            <CodingPanel projectId={project} workspaceId={'a'.repeat(64)} assistant={assistant} modelName="测试模型" dirty={false} onCompare={() => {}} />
+          </SessionProvider>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+    expect(screen.getByRole('link', { name: '配置 Agent 与模型' })).toHaveAttribute('href', `/projects/${project}/agents`);
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(100); });
+    expect(runPolls).toBe(1);
+
+    // Idle backoff (0 active runs): no poll at 4s, polls at 10s.
+    await act(async () => { await vi.advanceTimersByTimeAsync(4000); });
+    expect(runPolls).toBe(1);
+    await act(async () => { await vi.advanceTimersByTimeAsync(6500); });
+    expect(runPolls).toBe(2);
+
+    // Hidden: pauses polling.
+    visibility = 'hidden';
+    await act(async () => { document.dispatchEvent(new Event('visibilitychange')); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(25000); });
+    expect(runPolls).toBe(2);
+
+    // Visible again: immediate refetch.
+    visibility = 'visible';
+    await act(async () => {
+      document.dispatchEvent(new Event('visibilitychange'));
+      await vi.advanceTimersByTimeAsync(50);
+    });
+    expect(runPolls).toBe(3);
+  } finally {
+    client.clear();
+    vi.useRealTimers();
+    if (originalVisibility) Object.defineProperty(document, 'visibilityState', originalVisibility);
+    else delete (document as unknown as Record<string, unknown>).visibilityState;
+  }
 });

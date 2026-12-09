@@ -123,9 +123,11 @@ export function SessionProvider({
       .then(() => queryClient.cancelQueries())
       .catch(() => undefined)
       .then(() => {
+        if (controllerRef.current !== controller) return;
+        expiringRef.current = false;
         controller.abort();
         queryClient.clear();
-        if (controllerRef.current === controller) controllerRef.current = null;
+        controllerRef.current = null;
         setSession(null);
         void prepareAnonymous();
         setLogoutError(null);
@@ -167,17 +169,22 @@ export function SessionProvider({
 
   const logout = useCallback(async (): Promise<void> => {
     if (session === null) return;
+    const controller = controllerRef.current;
     await queryClient.cancelQueries();
     try {
       await sessionApi.logout(session.identity.csrfToken, session.signal);
     } catch (error) {
-      setLogoutError(
-        error instanceof ApiError
-          ? error
-          : new ApiError("network", "无法退出登录，请重试", { cause: error }),
-      );
-      return;
+      if (!isSessionInvalid(error)) {
+        setLogoutError(
+          error instanceof ApiError
+            ? error
+            : new ApiError("network", "无法退出登录，请重试", { cause: error }),
+        );
+        return;
+      }
     }
+    if (controller !== null && controllerRef.current !== controller) return;
+    expiringRef.current = false;
     controllerRef.current?.abort();
     queryClient.clear();
     controllerRef.current = null;

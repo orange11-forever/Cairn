@@ -107,3 +107,97 @@ def test_pre_iterator_disconnect_or_start_send_failure_closes_worker_and_release
         capacity.release()
 
     asyncio.run(scenario())
+
+
+def test_per_user_stream_cap_rejects_excess_concurrent_streams_and_releases_slots(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from cairn_api.errors import ApiProblem
+
+    monkeypatch.setattr(conversation_streaming, "STREAM_WORKERS", BoundedSemaphore(16))
+    monkeypatch.setattr(conversation_streaming, "MAX_USER_STREAMS", 3)
+    user_a = uuid4()
+    user_b = uuid4()
+    release_workers = Event()
+
+    class ConnectedRequest:
+        async def is_disconnected(self) -> bool:
+            return False
+
+    class Service:
+        def close(self) -> None:
+            return None
+
+    def append(
+        _service: KnowledgeConversationService,
+        *,
+        on_paragraph: Callable[[KnowledgeAnswerParagraph], None],
+        check_cancelled: Callable[[], None],
+        wait_for_delivery: Callable[[], None],
+    ) -> object:
+        wait_for_delivery()
+        check_cancelled()
+        on_paragraph(KnowledgeAnswerParagraph(text="段落", citationIds=["S1"]))
+        release_workers.wait(timeout=5)
+        check_cancelled()
+        raise ApiProblem(status_code=503, code="answer_unavailable", message="done")
+
+    async def scenario() -> None:
+        responses: list[conversation_streaming.CancellableConversationResponse] = []
+        try:
+            for _ in range(3):
+                responses.append(
+                    cast(
+                        conversation_streaming.CancellableConversationResponse,
+                        await conversation_streaming.conversation_stream(
+                            cast(Request, ConnectedRequest()),
+                            build_service=lambda: cast(KnowledgeConversationService, Service()),
+                            append=append,
+                            conversation_id=uuid4(),
+                            turn_id=uuid4(),
+                            trace_id="user-cap",
+                            user_id=user_a,
+                        ),
+                    )
+                )
+            with pytest.raises(ApiProblem) as throttled:
+                await conversation_streaming.conversation_stream(
+                    cast(Request, ConnectedRequest()),
+                    build_service=lambda: cast(KnowledgeConversationService, Service()),
+                    append=append,
+                    conversation_id=uuid4(),
+                    turn_id=uuid4(),
+                    trace_id="user-cap-4",
+                    user_id=user_a,
+                )
+            assert throttled.value.status_code == 429
+            assert throttled.value.headers.get("Retry-After") == "1"
+
+            # Another user is unaffected by user_a's per-user cap.
+            other = cast(
+                conversation_streaming.CancellableConversationResponse,
+                await conversation_streaming.conversation_stream(
+                    cast(Request, ConnectedRequest()),
+                    build_service=lambda: cast(KnowledgeConversationService, Service()),
+                    append=append,
+                    conversation_id=uuid4(),
+                    turn_id=uuid4(),
+                    trace_id="other-user",
+                    user_id=user_b,
+                ),
+            )
+            responses.append(other)
+        finally:
+            release_workers.set()
+            for resp in responses:
+                resp._cancelled.set()  # pyright: ignore[reportPrivateUsage]
+
+        for _ in range(200):
+            with conversation_streaming._USER_STREAMS_LOCK:  # pyright: ignore[reportPrivateUsage]
+                if not conversation_streaming._USER_STREAMS:  # pyright: ignore[reportPrivateUsage]
+                    break
+            await asyncio.sleep(0.01)
+        with conversation_streaming._USER_STREAMS_LOCK:  # pyright: ignore[reportPrivateUsage]
+            assert conversation_streaming._USER_STREAMS == {}  # pyright: ignore[reportPrivateUsage]
+
+    asyncio.run(scenario())

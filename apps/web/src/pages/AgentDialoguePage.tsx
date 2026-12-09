@@ -22,7 +22,13 @@ import { OperationDetails, SavedOperation } from "../components/projects/Project
 import { CairnLoader } from "../components/trail/CairnLoader.tsx";
 import { ThinkingStones } from "../components/trail/ThinkingStones.tsx";
 import { useAbortableAction } from "../hooks/useAbortableAction.ts";
-import { useProjectQuery, useProjectsQuery } from "../queries/projects.ts";
+import {
+  projectKeys,
+  structureKeys,
+  taskKeys,
+  useProjectQuery,
+  useProjectsQuery,
+} from "../queries/projects.ts";
 import { useSession } from "../session/SessionContext.tsx";
 
 type Message = {
@@ -361,7 +367,21 @@ function DialogueComposer({
       result,
     );
     setNotice("操作已执行并保存记录。");
-    void queryClient.invalidateQueries({ queryKey: ["projects", organizationId] });
+    const affectedProjectId = result.projectId || targetProjectId;
+    void queryClient.invalidateQueries({ queryKey: projectKeys.list(organizationId) });
+    void queryClient.invalidateQueries({
+      queryKey: structureKeys.scope(organizationId, affectedProjectId),
+    });
+    void queryClient.invalidateQueries({
+      queryKey: taskKeys.list(organizationId, affectedProjectId),
+      exact: true,
+    });
+    void queryClient.invalidateQueries({
+      queryKey: taskKeys.detailScope(organizationId, affectedProjectId),
+    });
+    void queryClient.invalidateQueries({
+      queryKey: taskKeys.dependencyScope(organizationId, affectedProjectId),
+    });
     if (result.action.type === "create_project") onCreated(result.projectId);
   }
 

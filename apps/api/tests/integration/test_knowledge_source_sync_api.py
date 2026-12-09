@@ -536,10 +536,10 @@ def test_queue_event_failure_rolls_back_sync_and_job(
         )
 
 
-def test_sync_openapi_exact_operations_schemas_statuses_and_headers() -> None:
-    from cairn_api.app import create_app
-
-    schema = create_app().openapi()
+def test_sync_openapi_exact_operations_schemas_statuses_and_headers(
+    default_openapi_schema: dict[str, Any],
+) -> None:
+    schema = default_openapi_schema
     path = "/api/v1/projects/{project_id}/knowledge/sources/{source_id}/syncs"
     response_ref = {"$ref": "#/components/schemas/KnowledgeSourceSyncResponse"}
     for url, method, success, extra, expected_ref in (

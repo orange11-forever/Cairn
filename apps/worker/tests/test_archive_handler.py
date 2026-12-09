@@ -1,14 +1,19 @@
+import logging
 from datetime import UTC, datetime, timedelta
 from io import BytesIO
 from tempfile import SpooledTemporaryFile as RealSpooledTemporaryFile
-from typing import Any, Self
+from typing import Any, Self, cast
 from uuid import uuid4
 from zipfile import ZipFile
 
 import cairn_worker.archive as archive_module
 import pytest
 from cairn_api.audit.models import AuditLog
+from cairn_api.knowledge import repository
+from cairn_api.knowledge.media import MediaDescriptor, SupportedMediaType
 from cairn_api.knowledge.models import (
+    EmbeddingProfile,
+    EmbeddingProfileStatus,
     IngestionItem,
     IngestionItemStatus,
     IngestionJob,
@@ -19,6 +24,7 @@ from cairn_api.knowledge.models import (
     JobKind,
     KnowledgeResource,
     KnowledgeResourceVersion,
+    UploadSession,
 )
 from cairn_api.projects.models import OutboxEvent
 from cairn_worker.archive import WorkerContext, build_archive_handler, inspect_archive
@@ -371,3 +377,247 @@ def test_entry_spool_io_failure_is_a_bounded_retry_through_run_once(
         for session in (claim_session, handler_session, failure_session)
         for fact in session.added
     )
+
+
+def test_archive_rollback_cleanup_failure_logs_structured_warning_without_secret(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Break caught: best-effort archive rollback cleanup failures must emit safe diagnostics."""
+    now = datetime(2026, 8, 14, 12, tzinfo=UTC)
+    claim = ClaimedJob(
+        job_id=uuid4(),
+        attempt_id=uuid4(),
+        org_id=uuid4(),
+        project_id=uuid4(),
+        job_kind=JobKind.EXPAND_ARCHIVE,
+        target_id=uuid4(),
+        lease_owner="archive-a:1",
+        lease_expires_at=now + timedelta(minutes=5),
+    )
+    job = IngestionJob(
+        id=claim.job_id,
+        org_id=claim.org_id,
+        project_id=claim.project_id,
+        job_kind=claim.job_kind,
+        target_id=claim.target_id,
+        status=IngestionJobStatus.RUNNING,
+        attempt=1,
+        max_attempts=5,
+        next_attempt_at=now,
+        lease_owner=claim.lease_owner,
+        lease_expires_at=claim.lease_expires_at,
+        heartbeat_at=now,
+    )
+    attempt = IngestionJobAttempt(
+        id=claim.attempt_id,
+        org_id=claim.org_id,
+        project_id=claim.project_id,
+        job_id=claim.job_id,
+        ordinal=1,
+        trigger=JobAttemptTrigger.AUTOMATIC,
+        status=IngestionJobAttemptStatus.RUNNING,
+        queued_at=now,
+        started_at=now,
+    )
+
+    class _ContextSession(_LeaseSession):
+        def __enter__(self) -> Self:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+    class _FailingStore:
+        def delete_object(self, *, object_key: str) -> None:
+            del object_key
+            raise RuntimeError("s3-credentials-secret")
+
+    with caplog.at_level(logging.WARNING, logger="cairn_worker.archive"):
+        archive_module._cleanup_object(  # pyright: ignore[reportPrivateUsage]
+            cast(Any, lambda: _ContextSession([job, attempt, 0])),
+            cast(Any, _FailingStore()),
+            "orgs/o/projects/p/uploads/u/zip-entries/secret-key",
+            claim,
+            now,
+        )
+
+    messages = "\n".join(record.getMessage() for record in caplog.records)
+    assert str(claim.job_id) in messages
+    assert str(claim.attempt_id) in messages
+    assert "RuntimeError" in messages
+    assert "s3-credentials-secret" not in messages
+    assert "secret-key" not in messages
+
+
+@pytest.mark.parametrize(
+    ("org_profile_version", "global_profile_version", "expected_chunking", "expected_job_profile"),
+    [
+        ("org-custom-v2", None, "org-custom-v2", "org-custom-v2"),
+        (None, "global-custom-v3", "global-custom-v3", "global-custom-v3"),
+        (None, None, repository.CHUNKING_PROFILE, repository.INGESTION_PROFILE_VERSION),
+    ],
+    ids=("active-org-profile", "active-global-profile", "fallback-without-profile"),
+)
+def test_archive_publish_propagates_active_embedding_profile_version_or_falls_back(
+    monkeypatch: pytest.MonkeyPatch,
+    org_profile_version: str | None,
+    global_profile_version: str | None,
+    expected_chunking: str,
+    expected_job_profile: str,
+) -> None:
+    """Break caught: archive expansion must use the org's active EmbeddingProfile.version."""
+    now = datetime(2026, 8, 14, 13, tzinfo=UTC)
+    org_id, project_id, batch_id = uuid4(), uuid4(), uuid4()
+    parent_id, upload_id, job_id, attempt_id = uuid4(), uuid4(), uuid4(), uuid4()
+    claim = ClaimedJob(
+        job_id=job_id,
+        attempt_id=attempt_id,
+        org_id=org_id,
+        project_id=project_id,
+        job_kind=JobKind.EXPAND_ARCHIVE,
+        target_id=parent_id,
+        lease_owner="archive-a:1",
+        lease_expires_at=now + timedelta(minutes=5),
+    )
+    archive_job = IngestionJob(
+        id=job_id,
+        org_id=org_id,
+        project_id=project_id,
+        job_kind=JobKind.EXPAND_ARCHIVE,
+        target_id=parent_id,
+        status=IngestionJobStatus.RUNNING,
+        attempt=1,
+        max_attempts=5,
+        next_attempt_at=now,
+        lease_owner=claim.lease_owner,
+        lease_expires_at=claim.lease_expires_at,
+        heartbeat_at=now,
+    )
+    attempt = IngestionJobAttempt(
+        id=attempt_id,
+        org_id=org_id,
+        project_id=project_id,
+        job_id=job_id,
+        ordinal=1,
+        trigger=JobAttemptTrigger.AUTOMATIC,
+        status=IngestionJobAttemptStatus.RUNNING,
+        queued_at=now,
+        started_at=now,
+    )
+    parent = IngestionItem(
+        id=parent_id,
+        org_id=org_id,
+        project_id=project_id,
+        batch_id=batch_id,
+        normalized_path="bundle.zip",
+        media_type="application/zip",
+        size_bytes=64,
+        sha256="a" * 64,
+        status=IngestionItemStatus.PROCESSING,
+    )
+    upload = UploadSession(
+        id=upload_id,
+        org_id=org_id,
+        project_id=project_id,
+        batch_id=batch_id,
+        item_id=parent_id,
+        original_file_name="bundle.zip",
+        declared_media_type="application/zip",
+        size_bytes=64,
+        sha256="a" * 64,
+        object_key=f"orgs/{org_id}/projects/{project_id}/uploads/{upload_id}/source",
+        expires_at=now + timedelta(hours=1),
+        completed_at=now,
+    )
+
+    def _make_profile(owner_org_id: Any, version: str) -> EmbeddingProfile:
+        return EmbeddingProfile(
+            id=uuid4(),
+            org_id=owner_org_id,
+            provider_key="default",
+            model="text-embedding-v4",
+            dimensions=1024,
+            distance_metric="cosine",
+            chunking_config={"maxCodepoints": 1800, "overlapCodepoints": 180},
+            index_config={"strategy": "exact", "candidateLimit": 50},
+            version=version,
+            status=EmbeddingProfileStatus.ACTIVE,
+        )
+
+    class _ExecuteResult:
+        def __init__(self, row: tuple[UploadSession, IngestionItem]) -> None:
+            self._row = row
+
+        def one_or_none(self) -> tuple[UploadSession, IngestionItem]:
+            return self._row
+
+    class _PublishSession(_LeaseSession):
+        def execute(self, _statement: object) -> _ExecuteResult:
+            return _ExecuteResult((upload, parent))
+
+        def scalars(self, _statement: object) -> list[object]:
+            return []
+
+        def flush(self) -> None:
+            for item in self.added:
+                if getattr(item, "id", None) is None and isinstance(
+                    item, (KnowledgeResource, KnowledgeResourceVersion, IngestionItem)
+                ):
+                    item.id = uuid4()
+
+    scalars: list[object | None] = [archive_job]
+    if org_profile_version is not None:
+        scalars.append(_make_profile(org_id, org_profile_version))
+    elif global_profile_version is not None:
+        scalars.extend([None, _make_profile(None, global_profile_version)])
+    else:
+        scalars.extend([None, None])
+    scalars.extend([None, None, None, archive_job, attempt])
+    session = _PublishSession(scalars)
+
+    def _noop_refresh(*_args: object, **_kwargs: object) -> None:
+        return None
+
+    monkeypatch.setattr(
+        "cairn_worker.archive.repository.refresh_batch_summary",
+        _noop_refresh,
+    )
+
+    prepared = [
+        archive_module._PreparedEntry(  # pyright: ignore[reportPrivateUsage]
+            plan=archive_module.ArchiveEntryPlan(
+                zip_name="docs/notes.txt",
+                normalized_path="docs/notes.txt",
+                media=MediaDescriptor(
+                    extension=".txt",
+                    media_type=SupportedMediaType.TEXT,
+                    is_archive=False,
+                    max_bytes=10 * 1024 * 1024,
+                ),
+                error_code=None,
+            ),
+            size_bytes=12,
+            sha256="b" * 64,
+            source=None,
+            object_key=f"orgs/{org_id}/projects/{project_id}/uploads/{upload_id}/zip-entries/1",
+        )
+    ]
+
+    archive_module._publish(  # pyright: ignore[reportPrivateUsage]
+        claim,
+        WorkerContext(
+            session=session,
+            session_factory=lambda: session,
+            heartbeat=_NoopHeartbeat(),
+            object_store=object(),
+            now=lambda: now,
+        ),
+        prepared,
+    )
+
+    versions = [item for item in session.added if isinstance(item, KnowledgeResourceVersion)]
+    jobs = [item for item in session.added if isinstance(item, IngestionJob)]
+    assert len(versions) == 1
+    assert len(jobs) == 1
+    assert versions[0].chunking_profile == expected_chunking
+    assert jobs[0].profile_version == expected_job_profile

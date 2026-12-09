@@ -702,3 +702,181 @@ def test_query_embedding_parses_valid_json_across_stream_chunks() -> None:
     )
 
     assert client.embed_query("chunked response") == [0.25, 0.5, 0.75]
+
+
+def test_search_does_not_acquire_for_update_and_verifies_live_actor_after_embedding(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service, _session, identity, project_id = _service(monkeypatch, _Embedding(_stage_vector()))
+    policy = cast(MagicMock, service.__dict__["_policy"])
+
+    service.search(
+        identity=identity,
+        project_id=project_id,
+        query="no write lock on read",
+        limit=10,
+        audit=AUDIT,
+    )
+
+    assert policy.require_project.call_count == 2
+    first_call, second_call = policy.require_project.call_args_list
+    assert first_call.kwargs == {}
+    assert second_call.kwargs == {"verify_live_actor": True}
+
+
+def test_search_unexpected_failure_logs_exception_class_without_raw_query(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    sentinel = "secret-search-prompt-sentinel"
+    service, _session, identity, project_id = _service(
+        monkeypatch,
+        _Embedding(RuntimeError(f"leaked detail {sentinel}")),
+    )
+
+    response = _search_failure_response(service, identity, project_id, sentinel)
+    captured = capsys.readouterr()
+
+    assert response.status_code == 500
+    assert "Knowledge operation search failed (RuntimeError)" in captured.err
+    assert sentinel not in captured.err
+    assert "leaked detail" not in captured.err
+
+
+def test_lexical_statement_adds_bounded_multi_token_contains_for_cjk_and_escapes_wildcards() -> None:
+    org_id = UUID("00000000-0000-4000-8000-000000000101")
+    project_id = UUID("00000000-0000-4000-8000-000000000102")
+    access_filter = column("authorization_policy_project_filter") == 1
+
+    multi_cjk = lexical_statement(
+        org_id=org_id,
+        project_id=project_id,
+        query="向量 索引 策略",
+        access_filter=access_filter,
+    ).compile(dialect=postgresql.dialect())
+    multi_text_params = [
+        value for key, value in multi_cjk.params.items() if key.startswith("normalized_text_")
+    ]
+    assert multi_text_params == ["向量 索引 策略", "向量 索引 策略", "向量", "索引", "策略"]
+    assert str(multi_cjk).lower().count(" like ") == 4
+
+    # Single token or single qualifying token does not emit extra multi-token AND predicates.
+    single_cjk = lexical_statement(
+        org_id=org_id,
+        project_id=project_id,
+        query="a 人工智能",
+        access_filter=access_filter,
+    ).compile(dialect=postgresql.dialect())
+    single_text_params = [
+        value for key, value in single_cjk.params.items() if key.startswith("normalized_text_")
+    ]
+    assert single_text_params == ["a 人工智能", "a 人工智能"]
+    assert str(single_cjk).lower().count(" like ") == 1
+
+    # Token fallback deduplicates and caps at first 6 distinct tokens >= 2 chars, with LIKE escaping.
+    capped = lexical_statement(
+        org_id=org_id,
+        project_id=project_id,
+        query="向量 向量 100% 索引_策略 召回 权限 撤回 额外 截断",
+        access_filter=access_filter,
+    ).compile(dialect=postgresql.dialect())
+    capped_token_params = [
+        value for key, value in capped.params.items() if key.startswith("normalized_text_")
+    ][2:]
+    assert capped_token_params == ["向量", "100/%", "索引/_策略", "召回", "权限", "撤回"]
+
+
+def test_vector_statement_uses_hnsw_1024_expression_and_partial_predicate() -> None:
+    org_id = UUID("00000000-0000-4000-8000-000000000101")
+    project_id = UUID("00000000-0000-4000-8000-000000000102")
+    access_filter = column("authorization_policy_project_filter") == 1
+
+    hnsw_sql = str(
+        vector_statement(
+            org_id=org_id,
+            project_id=project_id,
+            query_vector=_stage_vector(),
+            embedding_profile_id=PROFILE_ID,
+            embedding_profile_scope_org_id=PROFILE_SCOPE_ORG_ID,
+            access_filter=access_filter,
+        ).compile(dialect=postgresql.dialect())
+    ).lower()
+    limit_position = hnsw_sql.index(" limit ")
+    assert "vector_dims(chunk_embeddings.embedding) = 1024" in hnsw_sql[:limit_position]
+    assert "cast(chunk_embeddings.embedding as vector(1024)) <=>" in hnsw_sql
+    order_position = hnsw_sql.index(" order by ")
+    assert (
+        "cast(chunk_embeddings.embedding as vector(1024)) <=>"
+        in hnsw_sql[order_position:limit_position]
+    )
+
+    small_sql = str(
+        vector_statement(
+            org_id=org_id,
+            project_id=project_id,
+            query_vector=[0.0, 1.0, 0.0],
+            embedding_profile_id=PROFILE_ID,
+            embedding_profile_scope_org_id=PROFILE_SCOPE_ORG_ID,
+            access_filter=access_filter,
+        ).compile(dialect=postgresql.dialect())
+    ).lower()
+    assert "vector(1024)" not in small_sql
+    assert "vector_dims" not in small_sql
+
+
+def test_search_service_accepts_hnsw_strategy_and_rejects_unsupported_strategy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from cairn_api.knowledge import search_repository
+
+    embedding = _Embedding(_stage_vector())
+    service, _session, identity, project_id = _service(monkeypatch, embedding)
+    monkeypatch.setattr(
+        search_repository,
+        "get_active_embedding_profile",
+        Mock(
+            return_value=SimpleNamespace(
+                id=PROFILE_ID,
+                scope_org_id=PROFILE_SCOPE_ORG_ID,
+                provider_key="default",
+                model="text-embedding-v4",
+                dimensions=1024,
+                distance_metric="cosine",
+                index_config={"strategy": "hnsw", "candidateLimit": 50},
+            )
+        ),
+    )
+    response = service.search(
+        identity=identity,
+        project_id=project_id,
+        query="hnsw strategy",
+        limit=10,
+        audit=AUDIT,
+    )
+    assert response.retrieval_mode == "hybrid"
+
+    monkeypatch.setattr(
+        search_repository,
+        "get_active_embedding_profile",
+        Mock(
+            return_value=SimpleNamespace(
+                id=PROFILE_ID,
+                scope_org_id=PROFILE_SCOPE_ORG_ID,
+                provider_key="default",
+                model="text-embedding-v4",
+                dimensions=1024,
+                distance_metric="cosine",
+                index_config={"strategy": "ivfflat", "candidateLimit": 50},
+            )
+        ),
+    )
+    with pytest.raises(ApiProblem) as rejected:
+        service.search(
+            identity=identity,
+            project_id=project_id,
+            query="unsupported strategy",
+            limit=10,
+            audit=AUDIT,
+        )
+    assert rejected.value.status_code == 503
+    assert rejected.value.code == "embedding_unavailable"

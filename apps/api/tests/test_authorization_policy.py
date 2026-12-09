@@ -107,3 +107,66 @@ def test_database_policy_rejects_viewer_project_creation_with_forbidden_problem(
 def test_database_policy_allows_member_project_creation() -> None:
     # Break caught: ordinary members are incorrectly denied project creation.
     AuthorizationPolicy(Session()).require_project_creation(_identity(MembershipRole.MEMBER))
+
+
+def test_get_current_membership_role_uses_for_share_when_locking() -> None:
+    from unittest.mock import MagicMock
+
+    from cairn_api.authorization.repository import get_current_membership_role
+    from sqlalchemy.dialects import postgresql
+
+    session = MagicMock(spec=Session)
+    session.scalar.return_value = "member"
+    role = get_current_membership_role(
+        session,
+        org_id=UUID("00000000-0000-4000-8000-000000000201"),
+        membership_id=UUID("00000000-0000-4000-8000-000000000301"),
+        user_id=UUID("00000000-0000-4000-8000-000000000101"),
+        for_update=True,
+    )
+    assert role is MembershipRole.MEMBER
+    sql = str(session.scalar.call_args.args[0].compile(dialect=postgresql.dialect()))
+    assert "FOR SHARE OF memberships" in sql
+
+
+def test_require_project_verify_live_actor_checks_active_and_role_without_for_update(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from unittest.mock import MagicMock
+
+    from cairn_api.authorization import repository
+    from cairn_api.authorization.types import ProjectPermission
+    from sqlalchemy.dialects import postgresql
+
+    project_id = UUID("00000000-0000-4000-8000-000000000401")
+    session = MagicMock(spec=Session)
+    session.scalar.return_value = False
+    with pytest.raises(ApiProblem) as inactive:
+        AuthorizationPolicy(session).require_project(
+            _identity(MembershipRole.ADMIN),
+            project_id,
+            ProjectPermission.READ,
+            verify_live_actor=True,
+        )
+    assert (inactive.value.status_code, inactive.value.code) == (401, "session_invalid")
+    user_sql = str(session.scalar.call_args.args[0].compile(dialect=postgresql.dialect()))
+    assert "FOR UPDATE" not in user_sql
+
+    session.scalar.reset_mock()
+    session.scalar.side_effect = [True, None]
+    seen_for_update: list[bool] = []
+
+    def fake_role(_session: Session, **kwargs: object) -> MembershipRole | None:
+        seen_for_update.append(bool(kwargs.get("for_update")))
+        return MembershipRole.MEMBER
+
+    monkeypatch.setattr(repository, "get_current_membership_role", fake_role)
+    with pytest.raises(ApiProblem) as demoted:
+        AuthorizationPolicy(session).require_project(
+            _identity(MembershipRole.ADMIN),
+            project_id,
+            ProjectPermission.READ,
+            verify_live_actor=True,
+        )
+    assert (demoted.value.status_code, demoted.value.code) == (404, "not_found")
+    assert seen_for_update == [False]

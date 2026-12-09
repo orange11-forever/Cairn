@@ -1,5 +1,7 @@
 import hashlib
+import logging
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from io import BytesIO
 from typing import Any, cast
@@ -34,6 +36,17 @@ from cairn_worker.feishu_outcomes import FeishuSyncFailure
 from cairn_worker.leases import ClaimedJob, finish_job
 
 Now = Callable[[], datetime]
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class _PublishState:
+    project: Project
+    resource: KnowledgeResource | None
+    source: KnowledgeSource
+    sync: KnowledgeSourceSync
+    profile: EmbeddingProfile
+    same: KnowledgeResourceVersion | None
 
 
 def _failure(*, retryable: bool = False, retry_after: int | None = None) -> WorkerFailure:
@@ -120,6 +133,180 @@ def _trusted_target(
     return sync, source
 
 
+def _find_resource(
+    database: Session,
+    *,
+    claim: ClaimedJob,
+    source_id: UUID,
+    external_id: str,
+    lock: bool,
+) -> KnowledgeResource | None:
+    statement = (
+        select(KnowledgeResource)
+        .where(
+            KnowledgeResource.org_id == claim.org_id,
+            KnowledgeResource.project_id == claim.project_id,
+            KnowledgeResource.source_type == ResourceSourceType.FEISHU,
+            KnowledgeResource.source_id == str(source_id),
+            KnowledgeResource.external_id == external_id,
+        )
+        .execution_options(populate_existing=True)
+    )
+    if lock:
+        statement = statement.with_for_update()
+    return database.scalar(statement)
+
+
+def _load_publish_state(
+    database: Session,
+    *,
+    claim: ClaimedJob,
+    observed_source_id: UUID,
+    credential_ref: str,
+    external_id: str,
+    generation: int,
+    revision: str,
+    snapshot_revision_id: int,
+    content_sha256: str,
+    now: Now,
+    lock: bool,
+) -> _PublishState:
+    job_statement = (
+        select(IngestionJob)
+        .where(
+            IngestionJob.id == claim.job_id,
+            IngestionJob.org_id == claim.org_id,
+            IngestionJob.project_id == claim.project_id,
+            IngestionJob.job_kind == JobKind.SYNC_FEISHU_SOURCE,
+            IngestionJob.target_id == claim.target_id,
+        )
+        .execution_options(populate_existing=True)
+    )
+    attempt_statement = (
+        select(IngestionJobAttempt)
+        .where(
+            IngestionJobAttempt.id == claim.attempt_id,
+            IngestionJobAttempt.job_id == claim.job_id,
+        )
+        .execution_options(populate_existing=True)
+    )
+    if lock:
+        job_statement = job_statement.with_for_update()
+        attempt_statement = attempt_statement.with_for_update()
+    job = database.scalar(job_statement)
+    attempt = database.scalar(attempt_statement)
+    if (
+        job is None
+        or attempt is None
+        or job.status != IngestionJobStatus.RUNNING
+        or attempt.status != IngestionJobAttemptStatus.RUNNING
+        or job.lease_owner != claim.lease_owner
+        or job.profile_version != "feishu-sync-v1"
+        or job.lease_expires_at is None
+        or job.lease_expires_at <= now()
+    ):
+        raise WorkerFailure("lease_lost", "", retryable=True)
+
+    project_statement = (
+        select(Project)
+        .where(Project.id == claim.project_id, Project.org_id == claim.org_id)
+        .execution_options(populate_existing=True)
+    )
+    if lock:
+        project_statement = project_statement.with_for_update()
+    project = database.scalar(project_statement)
+    if project is None:
+        raise _failure()
+    resource = _find_resource(
+        database,
+        claim=claim,
+        source_id=observed_source_id,
+        external_id=external_id,
+        lock=lock,
+    )
+    source_statement = (
+        select(KnowledgeSource)
+        .where(
+            KnowledgeSource.id == observed_source_id,
+            KnowledgeSource.org_id == claim.org_id,
+            KnowledgeSource.project_id == claim.project_id,
+        )
+        .execution_options(populate_existing=True)
+    )
+    sync_statement = (
+        select(KnowledgeSourceSync)
+        .where(
+            KnowledgeSourceSync.id == claim.target_id,
+            KnowledgeSourceSync.org_id == claim.org_id,
+            KnowledgeSourceSync.project_id == claim.project_id,
+            KnowledgeSourceSync.source_id == observed_source_id,
+        )
+        .execution_options(populate_existing=True)
+    )
+    if lock:
+        source_statement = source_statement.with_for_update()
+        sync_statement = sync_statement.with_for_update()
+    source = database.scalar(source_statement)
+    sync = database.scalar(sync_statement)
+    if (
+        source is None
+        or sync is None
+        or source.status != "configured"
+        or source.provider != "feishu"
+        or source.access_policy != "project_members"
+        or source.credential_ref != credential_ref
+        or source.generation != generation
+        or source.external_id != external_id
+    ):
+        raise _failure()
+    if resource is not None and resource.deleted_at is not None:
+        raise FeishuSyncFailure(
+            code="feishu_resource_deleted",
+            source_id=source.id,
+            generation=generation,
+            retryable=False,
+            checked=True,
+        )
+    profile = _active_profile(database, claim.org_id)
+    if profile is None:
+        raise _failure()
+
+    versions = (
+        []
+        if resource is None
+        else list(
+            database.scalars(
+                select(KnowledgeResourceVersion).where(
+                    KnowledgeResourceVersion.org_id == claim.org_id,
+                    KnowledgeResourceVersion.project_id == claim.project_id,
+                    KnowledgeResourceVersion.resource_id == resource.id,
+                )
+            )
+        )
+    )
+    same = next((version for version in versions if version.source_version == revision), None)
+    if same is not None:
+        if same.sha256 != content_sha256:
+            raise _failure(retryable=True)
+    else:
+        newer = [
+            version
+            for version in versions
+            if is_canonical_feishu_revision(version.source_version)
+            and int(version.source_version) > snapshot_revision_id
+        ]
+        if newer:
+            raise _failure()
+    return _PublishState(
+        project=project,
+        resource=resource,
+        source=source,
+        sync=sync,
+        profile=profile,
+        same=same,
+    )
+
+
 def handle_feishu_source_sync(
     session: Any,
     claim: ClaimedJob,
@@ -137,6 +324,21 @@ def handle_feishu_source_sync(
     credential_ref = observed_source.credential_ref
     external_id = observed_source.external_id
     generation = observed_source.generation
+    observed_resource = _find_resource(
+        database,
+        claim=claim,
+        source_id=sync.source_id,
+        external_id=external_id,
+        lock=False,
+    )
+    if observed_resource is not None and observed_resource.deleted_at is not None:
+        raise FeishuSyncFailure(
+            code="feishu_resource_deleted",
+            source_id=observed_source.id,
+            generation=generation,
+            retryable=False,
+            checked=False,
+        )
     try:
         active_resolver = resolver or FeishuCredentialResolver.from_environment()
         client = active_resolver.create_client(
@@ -175,131 +377,99 @@ def handle_feishu_source_sync(
         raise _failure()
     heartbeat.ensure_owned()
 
-    job = database.scalar(
-        select(IngestionJob)
-        .where(
-            IngestionJob.id == claim.job_id,
-            IngestionJob.org_id == claim.org_id,
-            IngestionJob.project_id == claim.project_id,
-            IngestionJob.job_kind == JobKind.SYNC_FEISHU_SOURCE,
-            IngestionJob.target_id == claim.target_id,
-        )
-        .with_for_update()
-        .execution_options(populate_existing=True)
-    )
-    attempt = database.scalar(
-        select(IngestionJobAttempt)
-        .where(
-            IngestionJobAttempt.id == claim.attempt_id,
-            IngestionJobAttempt.job_id == claim.job_id,
-        )
-        .with_for_update()
-        .execution_options(populate_existing=True)
-    )
-    if (
-        job is None
-        or attempt is None
-        or job.status != IngestionJobStatus.RUNNING
-        or attempt.status != IngestionJobAttemptStatus.RUNNING
-        or job.lease_owner != claim.lease_owner
-        or job.profile_version != "feishu-sync-v1"
-        or job.lease_expires_at is None
-        or job.lease_expires_at <= now()
-    ):
-        raise WorkerFailure("lease_lost", "", retryable=True)
-
-    project = database.scalar(
-        select(Project)
-        .where(Project.id == claim.project_id, Project.org_id == claim.org_id)
-        .with_for_update()
-    )
-    if project is None:
-        raise _failure()
-    resource = database.scalar(
-        select(KnowledgeResource)
-        .where(
-            KnowledgeResource.org_id == claim.org_id,
-            KnowledgeResource.project_id == claim.project_id,
-            KnowledgeResource.source_type == ResourceSourceType.FEISHU,
-            KnowledgeResource.source_id == str(sync.source_id),
-            KnowledgeResource.external_id == external_id,
-        )
-        .with_for_update()
-    )
-    source = database.scalar(
-        select(KnowledgeSource)
-        .where(
-            KnowledgeSource.id == sync.source_id,
-            KnowledgeSource.org_id == claim.org_id,
-            KnowledgeSource.project_id == claim.project_id,
-        )
-        .with_for_update()
-        .execution_options(populate_existing=True)
-    )
-    sync = database.scalar(
-        select(KnowledgeSourceSync)
-        .where(
-            KnowledgeSourceSync.id == claim.target_id,
-            KnowledgeSourceSync.org_id == claim.org_id,
-            KnowledgeSourceSync.project_id == claim.project_id,
-            KnowledgeSourceSync.source_id == observed_source.id,
-        )
-        .with_for_update()
-        .execution_options(populate_existing=True)
-    )
-    if (
-        source is None
-        or sync is None
-        or source.status != "configured"
-        or source.provider != "feishu"
-        or source.access_policy != "project_members"
-        or source.credential_ref != credential_ref
-        or source.generation != generation
-        or source.external_id != external_id
-    ):
-        raise _failure()
-    if resource is not None and resource.deleted_at is not None:
-        raise FeishuSyncFailure(
-            code="feishu_resource_deleted", source_id=source.id,
-            generation=generation, retryable=False, checked=True,
-        )
-    profile = _active_profile(database, claim.org_id)
-    if profile is None:
-        raise _failure()
-
     revision = str(snapshot.revision_id)
-    versions = [] if resource is None else list(
-        database.scalars(
-            select(KnowledgeResourceVersion).where(
-                KnowledgeResourceVersion.org_id == claim.org_id,
-                KnowledgeResourceVersion.project_id == claim.project_id,
-                KnowledgeResourceVersion.resource_id == resource.id,
-            )
-        )
+    preflight = _load_publish_state(
+        database,
+        claim=claim,
+        observed_source_id=observed_source.id,
+        credential_ref=credential_ref,
+        external_id=external_id,
+        generation=generation,
+        revision=revision,
+        snapshot_revision_id=snapshot.revision_id,
+        content_sha256=snapshot.content_sha256,
+        now=now,
+        lock=False,
     )
-    same = next((version for version in versions if version.source_version == revision), None)
-    if same is not None:
-        if same.sha256 != snapshot.content_sha256:
-            raise _failure(retryable=True)
-        sync.resource_id = same.resource_id
-        sync.resource_version_id = same.id
+    version_id: UUID | None = None
+    object_key: str | None = None
+    if preflight.same is None:
+        version_id = uuid4()
+        object_key = (
+            f"orgs/{claim.org_id}/projects/{claim.project_id}/sources/"
+            f"{observed_source.id}/versions/{version_id}.txt"
+        )
+        uploaded_key = object_key
+        database.info.setdefault("cairn_rollback_cleanup", []).append(
+            lambda: object_store.delete_object(object_key=uploaded_key)
+        )
+        try:
+            object_store.put_object(
+                object_key=object_key,
+                source=BytesIO(content),
+                size_bytes=len(content),
+                content_type="text/plain; charset=utf-8",
+                checksum_sha256=snapshot.content_sha256,
+            )
+        except ObjectStoreUnavailable:
+            raise WorkerFailure.for_code("object_store_unavailable", "") from None
+
+    state = _load_publish_state(
+        database,
+        claim=claim,
+        observed_source_id=observed_source.id,
+        credential_ref=credential_ref,
+        external_id=external_id,
+        generation=generation,
+        revision=revision,
+        snapshot_revision_id=snapshot.revision_id,
+        content_sha256=snapshot.content_sha256,
+        now=now,
+        lock=True,
+    )
+    resource = state.resource
+    source = state.source
+    sync = state.sync
+    profile = state.profile
+    if state.same is not None:
+        if object_key is not None:
+            try:
+                object_store.delete_object(object_key=object_key)
+            except Exception as cleanup_error:  # noqa: BLE001 -- best-effort cleanup of raced object.
+                logger.warning(
+                    "Feishu duplicate-race object cleanup failed job_id=%s attempt_id=%s job_kind=%s error_type=%s",
+                    claim.job_id,
+                    claim.attempt_id,
+                    claim.job_kind.value,
+                    type(cleanup_error).__name__,
+                    extra={
+                        "job_id": str(claim.job_id),
+                        "attempt_id": str(claim.attempt_id),
+                        "job_kind": claim.job_kind.value,
+                        "error_type": type(cleanup_error).__name__,
+                    },
+                )
+        sync_now = now()
+        _requeue_failed_version_if_needed(
+            database,
+            claim=claim,
+            version=state.same,
+            profile=profile,
+            now=sync_now,
+        )
+        sync.resource_id = state.same.resource_id
+        sync.resource_version_id = state.same.id
         source.access_state = "available"
-        source.last_checked_at = now()
-        source.last_success_at = source.last_checked_at
+        source.last_checked_at = sync_now
+        source.last_success_at = sync_now
         source.last_error_code = None
         sync.failure_code = None
         _record_completion(database, claim=claim, sync=sync, source=source)
-        finish_job(database, claim=claim, now=now())
+        finish_job(database, claim=claim, now=sync_now)
         return
-    newer = [
-        version
-        for version in versions
-        if is_canonical_feishu_revision(version.source_version)
-        and int(version.source_version) > snapshot.revision_id
-    ]
-    if newer:
-        raise _failure()
 
+    if version_id is None or object_key is None:
+        raise _failure(retryable=True)
     if resource is None:
         title = snapshot.title.strip()[:512] or source.name.strip()[:512]
         resource = KnowledgeResource(
@@ -315,21 +485,6 @@ def handle_feishu_source_sync(
         database.flush()
     else:
         resource.title = snapshot.title.strip()[:512] or source.name.strip()[:512]
-    version_id = uuid4()
-    object_key = f"orgs/{claim.org_id}/projects/{claim.project_id}/sources/{source.id}/versions/{version_id}.txt"
-    database.info.setdefault("cairn_rollback_cleanup", []).append(
-        lambda: object_store.delete_object(object_key=object_key)
-    )
-    try:
-        object_store.put_object(
-            object_key=object_key,
-            source=BytesIO(content),
-            size_bytes=len(content),
-            content_type="text/plain; charset=utf-8",
-            checksum_sha256=snapshot.content_sha256,
-        )
-    except ObjectStoreUnavailable:
-        raise WorkerFailure.for_code("object_store_unavailable", "") from None
     version = KnowledgeResourceVersion(
         id=version_id,
         org_id=claim.org_id,
@@ -368,6 +523,81 @@ def handle_feishu_source_sync(
     sync.failure_code = None
     _record_completion(database, claim=claim, sync=sync, source=source)
     finish_job(database, claim=claim, now=now())
+
+
+def _requeue_failed_version_if_needed(
+    database: Session,
+    *,
+    claim: ClaimedJob,
+    version: KnowledgeResourceVersion,
+    profile: EmbeddingProfile,
+    now: datetime,
+) -> None:
+    if version.status != ResourceVersionStatus.FAILED:
+        return
+    locked_version = database.scalar(
+        select(KnowledgeResourceVersion)
+        .where(
+            KnowledgeResourceVersion.id == version.id,
+            KnowledgeResourceVersion.org_id == claim.org_id,
+            KnowledgeResourceVersion.project_id == claim.project_id,
+        )
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if locked_version is None or locked_version.status != ResourceVersionStatus.FAILED:
+        return
+    jobs = list(
+        database.scalars(
+            select(IngestionJob)
+            .where(
+                IngestionJob.org_id == claim.org_id,
+                IngestionJob.project_id == claim.project_id,
+                IngestionJob.job_kind == JobKind.INDEX_RESOURCE_VERSION,
+                IngestionJob.target_id == locked_version.id,
+            )
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+    )
+    if any(
+        existing.status in {IngestionJobStatus.QUEUED, IngestionJobStatus.RUNNING}
+        for existing in jobs
+    ):
+        return
+    existing_job = next(
+        (existing for existing in jobs if existing.profile_version == profile.version),
+        None,
+    )
+    if existing_job is not None and existing_job.status != IngestionJobStatus.FAILED:
+        return
+    locked_version.status = ResourceVersionStatus.QUEUED
+    locked_version.error_code = None
+    locked_version.processing_started_at = None
+    locked_version.ready_at = None
+    locked_version.parser_profile = repository.PARSER_PROFILE
+    locked_version.chunking_profile = profile.version
+    if existing_job is not None:
+        existing_job.status = IngestionJobStatus.QUEUED
+        existing_job.attempt = 0
+        existing_job.next_attempt_at = now
+        existing_job.lease_owner = None
+        existing_job.lease_expires_at = None
+        existing_job.heartbeat_at = None
+        existing_job.last_error_code = None
+        existing_job.completed_at = None
+    else:
+        database.add(
+            IngestionJob(
+                org_id=claim.org_id,
+                project_id=claim.project_id,
+                job_kind=JobKind.INDEX_RESOURCE_VERSION,
+                target_id=locked_version.id,
+                profile_version=profile.version,
+                next_attempt_at=now,
+            )
+        )
+    database.flush()
 
 
 def _record_completion(

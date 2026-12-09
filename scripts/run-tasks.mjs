@@ -14,6 +14,8 @@ const PARALLEL_STATIC_TASKS = new Set([
   "typecheck:api",
   "lint:worker",
   "typecheck:worker",
+  "lint:desktop",
+  "typecheck:desktop",
 ]);
 
 // Stage 2: isolated unit test suites and package builds share no ports or Docker state.
@@ -21,6 +23,7 @@ const PARALLEL_SUITE_TASKS = new Set([
   "test:web",
   "test:api",
   "test:worker",
+  "test:desktop",
   "build:api",
   "build:web",
 ]);

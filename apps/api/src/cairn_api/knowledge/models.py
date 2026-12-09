@@ -463,6 +463,18 @@ class UploadSession(Base):
             "id",
             postgresql_where=text("completed_at IS NULL AND abandoned_at IS NULL"),
         ),
+        Index(
+            "ix_upload_sessions_cleanup_expires",
+            "expires_at",
+            "id",
+            postgresql_where=text("completed_at IS NULL AND abandoned_at IS NULL"),
+        ),
+        Index(
+            "ix_upload_sessions_orphans",
+            "abandoned_at",
+            "id",
+            postgresql_where=text("abandoned_at IS NOT NULL AND resource_version_id IS NULL"),
+        ),
     )
 
     id: Mapped[UUID] = mapped_column(PostgreSQLUUID(as_uuid=True), primary_key=True, default=uuid4)
@@ -787,6 +799,12 @@ class ChunkEmbedding(Base):
             "org_id",
             "project_id",
             "embedding_profile_id",
+        ),
+        Index(
+            "ix_chunk_embeddings_hnsw_1024",
+            text("(embedding::vector(1024)) vector_cosine_ops"),
+            postgresql_using="hnsw",
+            postgresql_where=text("vector_dims(embedding) = 1024"),
         ),
     )
 

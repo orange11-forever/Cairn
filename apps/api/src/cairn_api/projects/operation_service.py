@@ -58,6 +58,7 @@ class ProjectOperationService(ProjectAnalysisService):
     ) -> ProjectOperationPreviewResponse:
         with self._session.begin():
             self._guard(project_id)
+            self._reserve_rate_limit()
             snapshot = self._snapshot(project_id)
             members, next_cursor = task_repository.list_assignees(
                 self._session, org_id=self._identity.organization.id, project_id=project_id,
@@ -229,7 +230,6 @@ class ProjectOperationService(ProjectAnalysisService):
             writer = ProjectService(self._session)
             identity, audit = self._identity, self._audit
             action = preview.suggestion.action
-            assert action is not None
             revisions = {task.id: task.revision for task in preview.snapshot.tasks}
             if isinstance(action, CreateTaskAction):
                 result = writer._create_task_in_transaction(
@@ -291,8 +291,7 @@ class ProjectOperationService(ProjectAnalysisService):
                     expected_revision=revisions[action.successor_task_id],
                     audit=audit,
                 ).model_dump(mode="json", by_alias=True)
-            else:
-                assert isinstance(action, RemoveDependencyAction)
+            elif isinstance(action, RemoveDependencyAction):
                 edge = next(
                     edge
                     for edge in preview.snapshot.dependencies
@@ -312,6 +311,10 @@ class ProjectOperationService(ProjectAnalysisService):
                     "successorTaskId": str(edge.successor_task_id),
                     "removed": True,
                 }
+            else:
+                raise ApiProblem(
+                    status_code=422, code="validation_error", message="不支持的操作类型"
+                )
             if isinstance(action, (AddDependencyAction, RemoveDependencyAction)):
                 titles = {str(task.id): task.title for task in preview.snapshot.tasks}
                 result["predecessorTitle"] = titles[str(result["predecessorTaskId"])]

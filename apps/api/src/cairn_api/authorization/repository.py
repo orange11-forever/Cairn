@@ -131,7 +131,9 @@ def get_current_membership_role(
         Membership.user_id == user_id,
     )
     if for_update:
-        statement = statement.with_for_update(of=Membership)
+        # Shared lock serializes against role updates/deletes (FOR UPDATE) without
+        # blocking concurrent project mutations across separate projects in an org.
+        statement = statement.with_for_update(read=True, of=Membership)
     role = session.scalar(statement)
     return None if role is None else MembershipRole(role)
 

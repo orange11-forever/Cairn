@@ -23,14 +23,17 @@ const APPROVED_SCRIPTS = [
   "generate:sdk",
   "infra:up",
   "lint:api",
+  "lint:desktop",
   "lint:worker",
   "test",
   "test:api",
+  "test:desktop",
   "test:sdk",
   "test:web",
   "test:worker",
   "typecheck",
   "typecheck:api",
+  "typecheck:desktop",
   "typecheck:sdk",
   "typecheck:web",
   "typecheck:worker",
@@ -74,6 +77,9 @@ test("root commands are allowlisted and shell neutral", async () => {
   assert.equal(root.scripts["test:worker"], "node scripts/run-task.mjs test:worker");
   assert.equal(root.scripts["lint:worker"], "node scripts/run-task.mjs lint:worker");
   assert.equal(root.scripts["typecheck:worker"], "node scripts/run-task.mjs typecheck:worker");
+  assert.equal(root.scripts["test:desktop"], "node scripts/run-task.mjs test:desktop");
+  assert.equal(root.scripts["lint:desktop"], "node scripts/run-task.mjs lint:desktop");
+  assert.equal(root.scripts["typecheck:desktop"], "node scripts/run-task.mjs typecheck:desktop");
   assert.equal(root.scripts["generate:sdk"], "node scripts/run-task.mjs generate:sdk");
   assert.equal(root.scripts["check:sdk"], "node scripts/run-task.mjs check:sdk");
   assert.equal(root.scripts["test:sdk"], "node scripts/run-task.mjs test:sdk");
@@ -81,15 +87,15 @@ test("root commands are allowlisted and shell neutral", async () => {
   assert.equal(root.scripts["verify:core"], "node scripts/run-task.mjs verify:core");
   assert.equal(
     root.scripts.test,
-    "node scripts/run-tasks.mjs test:sdk test:web test:api test:worker",
+    "node scripts/run-tasks.mjs test:sdk test:web test:api test:worker test:desktop",
   );
   assert.equal(
     root.scripts.typecheck,
-    "node scripts/run-tasks.mjs typecheck:sdk typecheck:web typecheck:api typecheck:worker",
+    "node scripts/run-tasks.mjs typecheck:sdk typecheck:web typecheck:api typecheck:worker typecheck:desktop",
   );
   assert.equal(
     root.scripts.verify,
-    "node scripts/run-tasks.mjs test:sdk typecheck:sdk check:sdk test:web typecheck:web test:api lint:api typecheck:api build:api test:worker lint:worker typecheck:worker verify:core",
+    "node scripts/run-tasks.mjs test:sdk typecheck:sdk check:sdk test:web typecheck:web test:api lint:api typecheck:api build:api test:worker lint:worker typecheck:worker test:desktop lint:desktop typecheck:desktop verify:core",
   );
 
   for (const [name, command] of Object.entries(root.scripts)) {
@@ -127,6 +133,27 @@ test("worker tasks use exact uv package invocations", () => {
     "uv",
     ["run", "--package", "cairn-api", "pyright", "apps/api/src", "apps/api/tests"],
   ]);
+  assert.deepEqual(taskInvocation("test:desktop", "linux"), [
+    "uv",
+    ["run", "--package", "cairn-worker", "pytest", "apps/desktop/tests", "-q", "-m", "not integration"],
+  ]);
+  assert.deepEqual(taskInvocation("lint:desktop", "win32"), [
+    "uv.exe",
+    [
+      "run",
+      "--package",
+      "cairn-worker",
+      "ruff",
+      "check",
+      "apps/desktop/src",
+      "apps/desktop/tests",
+      "apps/desktop/tools",
+    ],
+  ]);
+  assert.deepEqual(taskInvocation("typecheck:desktop", "linux"), [
+    "uv",
+    ["run", "--package", "cairn-worker", "pyright", "apps/desktop/src"],
+  ]);
 });
 
 test("multi-task runner batches static checks and unit suites ahead of exclusive stages", () => {
@@ -138,18 +165,28 @@ test("multi-task runner batches static checks and unit suites ahead of exclusive
       "lint:api",
       "test:api",
       "typecheck:api",
+      "lint:desktop",
+      "typecheck:desktop",
+      "test:desktop",
       "verify:core",
     ]),
     [
       {
         parallel: true,
         maxConcurrency: 4,
-        tasks: ["test:sdk", "typecheck:sdk", "lint:api", "typecheck:api"],
+        tasks: [
+          "test:sdk",
+          "typecheck:sdk",
+          "lint:api",
+          "typecheck:api",
+          "lint:desktop",
+          "typecheck:desktop",
+        ],
       },
       {
         parallel: true,
         maxConcurrency: 3,
-        tasks: ["test:web", "test:api"],
+        tasks: ["test:web", "test:api", "test:desktop"],
       },
       { parallel: false, maxConcurrency: 1, tasks: ["verify:core"] },
     ],

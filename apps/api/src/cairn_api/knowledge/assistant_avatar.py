@@ -8,6 +8,7 @@ from PIL import Image, UnidentifiedImageError
 
 AVATAR_MAX_LENGTH = 90_000
 AVATAR_PREFIX = "data:image/png;base64,"
+AVATAR_DATA_URL_PATTERN = r"^data:image/png;base64,[A-Za-z0-9+/]+={0,2}$"
 
 
 def validate_avatar(value: str | None) -> str | None:

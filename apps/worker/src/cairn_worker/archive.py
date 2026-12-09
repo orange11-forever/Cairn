@@ -1,5 +1,6 @@
+import codecs
 import hashlib
-import mimetypes
+import logging
 import re
 import stat
 import unicodedata
@@ -22,6 +23,8 @@ from cairn_api.knowledge.media import (
     verify_signature,
 )
 from cairn_api.knowledge.models import (
+    EmbeddingProfile,
+    EmbeddingProfileStatus,
     IngestionItem,
     IngestionItemStatus,
     IngestionJob,
@@ -49,8 +52,11 @@ from cairn_worker.leases import ClaimedJob, finish_job
 
 ARCHIVE_EXPANDED_MAX_BYTES = 500 * 1024 * 1024
 ARCHIVE_ENTRY_LIMIT = 200
+ARCHIVE_MAX_RAW_ENTRIES = 2000
 ARCHIVE_ENTRY_MAX_BYTES = 50 * 1024 * 1024
 MAX_COMPRESSION_RATIO = 100.0
+_WINDOWS_REPARSE_POINT_ATTR = 0x0400
+logger = logging.getLogger(__name__)
 _ARCHIVE_SOURCE_MAX_BYTES = 100 * 1024 * 1024
 _COPY_CHUNK_BYTES = 1024 * 1024
 _ENTRY_SPOOL_BYTES = 8 * 1024 * 1024
@@ -65,6 +71,27 @@ _OPC_MEDIA_TYPES = frozenset(
         SupportedMediaType.XLSX,
     }
 )
+_TEXT_MEDIA_TYPES = frozenset(
+    {
+        SupportedMediaType.CSV,
+        SupportedMediaType.HTML,
+        SupportedMediaType.TEXT,
+        SupportedMediaType.MARKDOWN,
+    }
+)
+_EXTENSION_MEDIA_TYPES: dict[str, SupportedMediaType] = {
+    ".pdf": SupportedMediaType.PDF,
+    ".docx": SupportedMediaType.DOCX,
+    ".pptx": SupportedMediaType.PPTX,
+    ".xlsx": SupportedMediaType.XLSX,
+    ".csv": SupportedMediaType.CSV,
+    ".html": SupportedMediaType.HTML,
+    ".htm": SupportedMediaType.HTML,
+    ".txt": SupportedMediaType.TEXT,
+    ".md": SupportedMediaType.MARKDOWN,
+    ".markdown": SupportedMediaType.MARKDOWN,
+    ".zip": SupportedMediaType.ZIP,
+}
 
 
 class Heartbeat(Protocol):
@@ -97,7 +124,7 @@ class _PreparedEntry:
     plan: ArchiveEntryPlan
     size_bytes: int
     sha256: str
-    source: BinaryIO
+    source: BinaryIO | None
     object_key: str | None = None
 
 
@@ -179,18 +206,20 @@ def _normalize_path(zip_name: str) -> tuple[str, bool]:
 
 def _is_symlink(info: ZipInfo) -> bool:
     unix_mode = info.external_attr >> 16
-    return info.create_system == 3 and stat.S_IFMT(unix_mode) == stat.S_IFLNK
+    if stat.S_IFMT(unix_mode) == stat.S_IFLNK:
+        return True
+    return bool(info.external_attr & _WINDOWS_REPARSE_POINT_ATTR)
 
 
 def _descriptor(path: str, size_bytes: int) -> MediaDescriptor | None:
     file_name = PurePosixPath(path).name
-    guessed, _encoding = mimetypes.guess_type(file_name, strict=False)
-    if guessed is None:
+    media_type = _EXTENSION_MEDIA_TYPES.get(PurePosixPath(file_name).suffix.lower())
+    if media_type is None:
         return None
     try:
         return validate_upload_intent(
             file_name=file_name,
-            declared_media_type=guessed,
+            declared_media_type=media_type.value,
             size_bytes=size_bytes,
         )
     except MediaValidationError as error:
@@ -199,12 +228,19 @@ def _descriptor(path: str, size_bytes: int) -> MediaDescriptor | None:
         raise _failure(error.code) from None
 
 
-def _metadata_plans(archive: ZipFile) -> list[tuple[ZipInfo, ArchiveEntryPlan]]:
+def _metadata_plans(
+    archive: ZipFile,
+) -> tuple[list[tuple[ZipInfo, ArchiveEntryPlan]], list[ZipInfo]]:
     plans: list[tuple[ZipInfo, ArchiveEntryPlan]] = []
+    empty_entries: list[ZipInfo] = []
+    file_entry_count = 0
     duplicate_keys: set[str] = set()
     expanded_bytes = 0
     compressed_bytes = 0
-    for info in archive.infolist():
+    infos = archive.infolist()
+    if len(infos) > ARCHIVE_MAX_RAW_ENTRIES:
+        raise _failure("archive_limit_exceeded")
+    for info in infos:
         normalized_path, path_is_directory = _normalize_path(info.orig_filename)
         is_directory = info.is_dir() or path_is_directory
         if len(normalized_path) > _NORMALIZED_PATH_MAX_LENGTH or (
@@ -222,8 +258,15 @@ def _metadata_plans(archive: ZipFile) -> list[tuple[ZipInfo, ArchiveEntryPlan]]:
         duplicate_keys.add(duplicate_key)
         if is_directory:
             continue
-        if len(plans) >= ARCHIVE_ENTRY_LIMIT:
+        if file_entry_count >= ARCHIVE_ENTRY_LIMIT:
             raise _failure("archive_limit_exceeded")
+        file_entry_count += 1
+        if info.file_size == 0:
+            if PurePosixPath(normalized_path).suffix.lower() == ".zip":
+                raise _failure("archive_nested")
+            compressed_bytes += info.compress_size
+            empty_entries.append(info)
+            continue
         if info.file_size > ARCHIVE_ENTRY_MAX_BYTES:
             raise _failure("archive_limit_exceeded")
         expanded_bytes += info.file_size
@@ -253,7 +296,7 @@ def _metadata_plans(archive: ZipFile) -> list[tuple[ZipInfo, ArchiveEntryPlan]]:
         compressed_bytes == 0 or expanded_bytes / compressed_bytes > MAX_COMPRESSION_RATIO
     ):
         raise _failure("archive_limit_exceeded")
-    return plans
+    return plans, empty_entries
 
 
 def _copy_archive(source: BinaryIO) -> tuple[BinaryIO, int, str]:
@@ -282,6 +325,26 @@ def _copy_archive(source: BinaryIO) -> tuple[BinaryIO, int, str]:
         raise
 
 
+def _trim_truncated_text_prefix(prefix: bytes, *, media_type: str) -> bytes:
+    encodings = (
+        ("utf-8-sig", "gb18030")
+        if media_type == SupportedMediaType.CSV
+        else ("utf-8-sig",)
+    )
+    for encoding in encodings:
+        decoder = codecs.getincrementaldecoder(encoding)(errors="strict")
+        try:
+            decoder.decode(prefix, final=False)
+        except UnicodeDecodeError:
+            continue
+        pending, _ = decoder.getstate()
+        if not pending:
+            return prefix
+        if len(pending) < len(prefix):
+            return prefix[: -len(pending)]
+    return prefix
+
+
 def _verify_signature(prepared: _PreparedEntry, prefix: bytes) -> None:
     descriptor = prepared.plan.media
     if descriptor is None:
@@ -292,6 +355,7 @@ def _verify_signature(prepared: _PreparedEntry, prefix: bytes) -> None:
         raise _failure("archive_nested")
     opc_members: tuple[str, ...] = ()
     if descriptor.media_type in _OPC_MEDIA_TYPES:
+        assert prepared.source is not None
         try:
             prepared.source.seek(0)
             with ZipFile(prepared.source) as opc:
@@ -300,31 +364,53 @@ def _verify_signature(prepared: _PreparedEntry, prefix: bytes) -> None:
             raise _spool_io_failure() from None
         except (BadZipFile, LargeZipFile, EOFError):
             raise _failure("upload_media_type_mismatch") from None
+    verification_prefix = (
+        _trim_truncated_text_prefix(prefix, media_type=descriptor.media_type)
+        if prepared.size_bytes > len(prefix) and descriptor.media_type in _TEXT_MEDIA_TYPES
+        else prefix
+    )
     try:
+        assert prepared.source is not None
         prepared.source.seek(0)
-        verify_signature(descriptor=descriptor, prefix=prefix, opc_members=opc_members)
+        verify_signature(
+            descriptor=descriptor,
+            prefix=verification_prefix,
+            opc_members=opc_members,
+        )
     except MediaValidationError as error:
         raise _failure(error.code) from None
+
+
+def _close_prepared_entries(entries: list[_PreparedEntry]) -> None:
+    for prepared in entries:
+        if prepared.source is not None:
+            prepared.source.close()
 
 
 def _prepare_entries(archive_source: BinaryIO) -> list[_PreparedEntry]:
     prepared_entries: list[_PreparedEntry] = []
     try:
         with ZipFile(archive_source) as archive:
-            plans = _metadata_plans(archive)
+            plans, empty_entries = _metadata_plans(archive)
+            for empty_info in empty_entries:
+                with archive.open(empty_info, "r") as entry:
+                    if entry.read(1):
+                        raise _malformed_archive_failure()
             actual_expanded = 0
             for info, plan in plans:
-                target = cast(
-                    BinaryIO,
-                    _RetryableEntrySpool(
-                        cast(
-                            BinaryIO,
-                            SpooledTemporaryFile(  # noqa: SIM115
-                                max_size=_ENTRY_SPOOL_BYTES, mode="w+b"
-                            ),
-                        )
-                    ),
-                )
+                target: BinaryIO | None = None
+                if plan.media is not None:
+                    target = cast(
+                        BinaryIO,
+                        _RetryableEntrySpool(
+                            cast(
+                                BinaryIO,
+                                SpooledTemporaryFile(  # noqa: SIM115
+                                    max_size=_ENTRY_SPOOL_BYTES, mode="w+b"
+                                ),
+                            )
+                        ),
+                    )
                 try:
                     digest = hashlib.sha256()
                     size_bytes = 0
@@ -344,10 +430,12 @@ def _prepare_entries(archive_source: BinaryIO) -> list[_PreparedEntry]:
                             if len(prefix) < 8192:
                                 prefix.extend(chunk[: 8192 - len(prefix)])
                             digest.update(chunk)
-                            target.write(chunk)
+                            if target is not None:
+                                target.write(chunk)
                     if size_bytes != info.file_size:
                         raise _malformed_archive_failure()
-                    target.seek(0)
+                    if target is not None:
+                        target.seek(0)
                     prepared = _PreparedEntry(
                         plan=plan,
                         size_bytes=size_bytes,
@@ -355,23 +443,22 @@ def _prepare_entries(archive_source: BinaryIO) -> list[_PreparedEntry]:
                         source=target,
                     )
                     _verify_signature(prepared, bytes(prefix))
-                    target.seek(0)
+                    if target is not None:
+                        target.seek(0)
                     prepared_entries.append(prepared)
                 except BaseException:
-                    target.close()
+                    if target is not None:
+                        target.close()
                     raise
         return prepared_entries
     except WorkerFailure:
-        for prepared in prepared_entries:
-            prepared.source.close()
+        _close_prepared_entries(prepared_entries)
         raise
     except OSError:
-        for prepared in prepared_entries:
-            prepared.source.close()
+        _close_prepared_entries(prepared_entries)
         raise _spool_io_failure() from None
     except (BadZipFile, LargeZipFile, EOFError, RuntimeError, ValueError):
-        for prepared in prepared_entries:
-            prepared.source.close()
+        _close_prepared_entries(prepared_entries)
         raise _malformed_archive_failure() from None
 
 
@@ -382,8 +469,7 @@ def inspect_archive(source: BinaryIO) -> list[ArchiveEntryPlan]:
         prepared = _prepare_entries(archive_source)
         return [entry.plan for entry in prepared]
     finally:
-        for entry in prepared:
-            entry.source.close()
+        _close_prepared_entries(prepared)
         archive_source.close()
 
 
@@ -461,7 +547,7 @@ def _put_entry(store: ObjectStore, entry: _PreparedEntry, object_key: str) -> bo
             raise _failure("object_store_unavailable")
         return False
     descriptor = entry.plan.media
-    assert descriptor is not None
+    assert descriptor is not None and entry.source is not None
     try:
         entry.source.seek(0)
         store.put_object(
@@ -531,7 +617,20 @@ def _cleanup_object(
             )
             if int(references or 0) == 0:
                 store.delete_object(object_key=object_key)
-    except Exception:  # noqa: BLE001 -- rollback cleanup is deliberately best-effort.
+    except Exception as error:  # noqa: BLE001 -- rollback cleanup is deliberately best-effort.
+        logger.warning(
+            "Archive rollback object cleanup failed job_id=%s attempt_id=%s job_kind=%s error_type=%s",
+            claim.job_id,
+            claim.attempt_id,
+            claim.job_kind.value,
+            type(error).__name__,
+            extra={
+                "job_id": str(claim.job_id),
+                "attempt_id": str(claim.attempt_id),
+                "job_kind": claim.job_kind.value,
+                "error_type": type(error).__name__,
+            },
+        )
         return
 
 
@@ -554,12 +653,30 @@ def _register_rollback_cleanup(
     )
 
 
+def _active_profile(session: Session, org_id: UUID) -> EmbeddingProfile | None:
+    profile = session.scalar(
+        select(EmbeddingProfile).where(
+            EmbeddingProfile.org_id == org_id,
+            EmbeddingProfile.status == EmbeddingProfileStatus.ACTIVE,
+        )
+    )
+    if profile is not None:
+        return profile
+    return session.scalar(
+        select(EmbeddingProfile).where(
+            EmbeddingProfile.org_id.is_(None),
+            EmbeddingProfile.status == EmbeddingProfileStatus.ACTIVE,
+        )
+    )
+
+
 def _resource_and_version(
     session: Session,
     *,
     claim: ClaimedJob,
     upload: UploadSession,
     entry: _PreparedEntry,
+    chunking_profile: str,
 ) -> tuple[KnowledgeResource, KnowledgeResourceVersion]:
     source_id = str(upload.id)
     path = entry.plan.normalized_path
@@ -615,7 +732,7 @@ def _resource_and_version(
             size_bytes=entry.size_bytes,
             sha256=entry.sha256,
             parser_profile=repository.PARSER_PROFILE,
-            chunking_profile=repository.CHUNKING_PROFILE,
+            chunking_profile=chunking_profile,
             status=ResourceVersionStatus.QUEUED,
         )
         session.add(version)
@@ -647,6 +764,7 @@ def _publish(claim: ClaimedJob, context: WorkerContext, prepared: list[_Prepared
     }
     supported_count = 0
     failed_count = 0
+    resolved_profile: tuple[str, str] | None = None
     for entry in prepared:
         child = existing_children.get(entry.plan.normalized_path)
         if child is None:
@@ -678,8 +796,20 @@ def _publish(claim: ClaimedJob, context: WorkerContext, prepared: list[_Prepared
             child.resource_version_id = None
             failed_count += 1
             continue
+        if resolved_profile is None:
+            active_profile = _active_profile(session, claim.org_id)
+            resolved_profile = (
+                (active_profile.version, active_profile.version)
+                if active_profile is not None
+                else (repository.CHUNKING_PROFILE, repository.INGESTION_PROFILE_VERSION)
+            )
+        chunking_profile, job_profile_version = resolved_profile
         resource, version = _resource_and_version(
-            session, claim=claim, upload=target.upload, entry=entry
+            session,
+            claim=claim,
+            upload=target.upload,
+            entry=entry,
+            chunking_profile=chunking_profile,
         )
         child.status = IngestionItemStatus.QUEUED
         child.error_code = None
@@ -693,18 +823,21 @@ def _publish(claim: ClaimedJob, context: WorkerContext, prepared: list[_Prepared
                 IngestionJob.project_id == claim.project_id,
                 IngestionJob.job_kind == JobKind.INDEX_RESOURCE_VERSION,
                 IngestionJob.target_id == version.id,
-                IngestionJob.profile_version == repository.INGESTION_PROFILE_VERSION,
+                IngestionJob.profile_version == job_profile_version,
             )
         )
         if existing_job is None:
-            repository.create_ingestion_job(
-                session,
-                org_id=claim.org_id,
-                project_id=claim.project_id,
-                job_kind=JobKind.INDEX_RESOURCE_VERSION,
-                target_id=version.id,
-                next_attempt_at=now,
+            session.add(
+                IngestionJob(
+                    org_id=claim.org_id,
+                    project_id=claim.project_id,
+                    job_kind=JobKind.INDEX_RESOURCE_VERSION,
+                    target_id=version.id,
+                    profile_version=job_profile_version,
+                    next_attempt_at=now,
+                )
             )
+            session.flush()
         supported_count += 1
     target.parent.status = IngestionItemStatus.READY
     target.parent.error_code = None
@@ -788,8 +921,7 @@ def handle_expand_archive(claim: ClaimedJob, context: WorkerContext) -> None:
                 )
         _publish(claim, context, prepared)
     finally:
-        for entry in prepared:
-            entry.source.close()
+        _close_prepared_entries(prepared)
         archive_source.close()
 
 
@@ -817,6 +949,7 @@ __all__ = [
     "ARCHIVE_ENTRY_LIMIT",
     "ARCHIVE_ENTRY_MAX_BYTES",
     "ARCHIVE_EXPANDED_MAX_BYTES",
+    "ARCHIVE_MAX_RAW_ENTRIES",
     "MAX_COMPRESSION_RATIO",
     "ArchiveEntryPlan",
     "WorkerContext",

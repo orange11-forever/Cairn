@@ -331,7 +331,7 @@ def test_sync_of_soft_deleted_resource_reports_safe_actionable_code_without_revi
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("index_status", ["queued", "running", "failed", "completed"])
+@pytest.mark.parametrize("index_status", ["queued", "running", "completed"])
 def test_duplicate_revision_reuses_version_and_preserves_index_lifecycle(
     sync_case: SyncCase,
     index_status: str,
@@ -349,8 +349,8 @@ def test_duplicate_revision_reuses_version_and_preserves_index_lifecycle(
         assert index is not None and version is not None and resource is not None
         index.status = index_status
         index.attempt = 1 if index_status != "queued" else 0
-        index.completed_at = case.now if index_status in {"completed", "failed"} else None
-        index.last_error_code = "parser_failed" if index_status == "failed" else None
+        index.completed_at = case.now if index_status == "completed" else None
+        index.last_error_code = None
         if index_status == "running":
             index.lease_owner = "index-worker:1"
             index.lease_expires_at = case.now + timedelta(minutes=5)
@@ -358,10 +358,9 @@ def test_duplicate_revision_reuses_version_and_preserves_index_lifecycle(
         version.status = {
             "queued": "queued",
             "running": "processing",
-            "failed": "failed",
             "completed": "ready",
         }[index_status]
-        version.error_code = "parser_failed" if index_status == "failed" else None
+        version.error_code = None
         version.processing_started_at = case.now if index_status != "queued" else None
         version.ready_at = case.now if index_status == "completed" else None
         if index_status == "completed":
@@ -409,6 +408,68 @@ def test_duplicate_revision_reuses_version_and_preserves_index_lifecycle(
             resource.current_version_id,
         ) == saved
     assert case.job().status == "completed"
+
+
+@pytest.mark.integration
+def test_duplicate_revision_requeues_failed_version_for_indexing(
+    sync_case: SyncCase,
+) -> None:
+    """Break caught: re-syncing an unchanged revision must recover a FAILED version."""
+    case = sync_case
+    assert case.run()
+    first_sync_id = case.sync_id
+    case.next_sync()
+    with case.factory.begin() as session:
+        index = session.scalar(
+            select(IngestionJob).where(IngestionJob.job_kind == JobKind.INDEX_RESOURCE_VERSION)
+        )
+        version = session.scalar(select(KnowledgeResourceVersion))
+        resource = session.scalar(select(KnowledgeResource))
+        assert index is not None and version is not None and resource is not None
+        index.status = "failed"
+        index.attempt = 1
+        index.completed_at = case.now
+        index.last_error_code = "parser_failed"
+        version.status = "failed"
+        version.error_code = "parser_failed"
+        version.processing_started_at = case.now
+        version.ready_at = None
+        index_id, version_id, resource_id = index.id, version.id, resource.id
+
+    assert case.run()
+    assert len(case.store.writes) == 1
+    assert case.job().status == "completed"
+
+    with case.factory() as session:
+        syncs = [session.get(KnowledgeSourceSync, value) for value in (first_sync_id, case.sync_id)]
+        assert {(sync.resource_id, sync.resource_version_id) for sync in syncs if sync} == {
+            (resource_id, version_id)
+        }
+        assert session.scalar(select(func.count()).select_from(KnowledgeResourceVersion)) == 1
+        assert (
+            session.scalar(
+                select(func.count())
+                .select_from(IngestionJob)
+                .where(IngestionJob.job_kind == JobKind.INDEX_RESOURCE_VERSION)
+            )
+            == 1
+        )
+        index = session.get(IngestionJob, index_id)
+        version = session.get(KnowledgeResourceVersion, version_id)
+        assert index is not None and version is not None
+        assert (
+            index.status,
+            index.attempt,
+            index.last_error_code,
+            index.completed_at,
+            index.next_attempt_at,
+        ) == ("queued", 0, None, None, case.now)
+        assert (
+            version.status,
+            version.error_code,
+            version.processing_started_at,
+            version.ready_at,
+        ) == ("queued", None, None, None)
 
 
 @pytest.mark.integration
@@ -733,6 +794,12 @@ def test_retry_budget_terminalizes_sync_once_without_result(
                 is None
             )
     case.assert_terminal("ingestion_retry_exhausted")
+    with case.factory() as session:
+        sync = session.get(KnowledgeSourceSync, case.sync_id)
+        assert sync is not None
+        assert sync.failure_code == (
+            "feishu_unavailable" if exhaustion == "failure" else "ingestion_retry_exhausted"
+        )
     case.assert_no_result()
     assert not case.run()
     case.assert_terminal("ingestion_retry_exhausted")

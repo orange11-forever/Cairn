@@ -1,11 +1,13 @@
 import { afterEach, expect, test, vi } from "vitest";
 
+import { apiOrigins } from "../../src/api/config.ts";
 import {
   completeKnowledgeUpload,
   createKnowledgeUploadBatch,
   fetchKnowledgeBatch,
   putKnowledgeObject,
 } from "../../src/api/knowledgeUploads.ts";
+import { stubDesktopWebview } from "./helpers.ts";
 
 const PROJECT_ID = "00000000-0000-4000-8000-000000004001";
 const BATCH_ID = "00000000-0000-4000-8000-000000008001";
@@ -544,6 +546,10 @@ test("puts the file with the exact object-store instruction and reports computab
 
 test.each([
   ["same-origin", new URL("/private-object?signature=private-origin", window.location.href).href],
+  ["web desktop-objects path", new URL("/desktop/objects/private-item", window.location.href).href],
+  ["identity API origin", new URL("/api/v1/projects/private-id", apiOrigins.identity).href],
+  ["file scheme", "file:///etc/private-passwd"],
+  ["data scheme", "data:text/plain;base64,cHJpdmF0ZQ=="],
   ["unparseable", "http://[private-invalid-url"],
 ] as const)("rejects a %s instruction URL before constructing an XHR", async (_case, url) => {
   const xhr = fakeXhr();
@@ -580,6 +586,55 @@ test.each([
   expect((outcome.error as Error & { cause?: unknown }).cause).toBeUndefined();
   expect((outcome.error as Error).message).not.toContain("private");
   expect(errorLog).not.toHaveBeenCalled();
+});
+
+test("allows same-origin /desktop/objects/ uploads in the desktop host", async () => {
+  stubDesktopWebview();
+  const xhr = fakeXhr();
+  const xhrFactory = vi.fn(() => asXmlHttpRequest(xhr));
+  const localUrl = new URL("/desktop/objects/upload-1?sig=ok", window.location.href).href;
+  const file = new File(["desktop-upload"], "design.pdf", { type: "application/pdf" });
+  const pending = putKnowledgeObject({
+    instruction: { ...objectInstruction, url: localUrl },
+    file,
+    signal: new AbortController().signal,
+    onProgress: vi.fn(),
+    xhrFactory,
+  });
+
+  expect(xhrFactory).toHaveBeenCalledTimes(1);
+  expect(xhr.open).toHaveBeenCalledWith("PUT", localUrl, true);
+  expect(xhr.withCredentials).toBe(false);
+  expect(xhr.send).toHaveBeenCalledWith(file);
+
+  xhr.status = 200;
+  fire(xhr.onload);
+  await expect(pending).resolves.toBeUndefined();
+});
+
+test.each([
+  ["same-origin API route", new URL("/api/v1/logout?signature=private", window.location.href).href],
+  ["path traversal out of /desktop/objects/", new URL("/desktop/objects/../../api/v1/private", window.location.href).href],
+  ["file scheme on desktop", "file:///desktop/objects/private"],
+] as const)("desktop host still rejects %s upload URLs before constructing an XHR", async (_case, url) => {
+  stubDesktopWebview();
+  const xhr = fakeXhr();
+  const xhrFactory = vi.fn(() => asXmlHttpRequest(xhr));
+  const pending = putKnowledgeObject({
+    instruction: { ...objectInstruction, url },
+    file: new File(["blocked"], "notes.md"),
+    signal: new AbortController().signal,
+    onProgress: vi.fn(),
+    xhrFactory,
+  });
+
+  await expect(pending).rejects.toMatchObject({
+    kind: "network",
+    message: "文件直传失败，请重试",
+    context: null,
+  });
+  expect(xhrFactory).not.toHaveBeenCalled();
+  expect(xhr.send).not.toHaveBeenCalled();
 });
 
 test("accepts an object-store 204 response", async () => {

@@ -8,6 +8,7 @@ WORKER_SRC = Path(__file__).resolve().parents[1] / "src" / "cairn_worker"
 ALLOWED_CAIRN_API_MODULES = frozenset(
     {
         "cairn_api.audit.repository",
+        "cairn_api.db.errors",
         "cairn_api.db.metadata",
         "cairn_api.db.session",
         "cairn_api.knowledge",

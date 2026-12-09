@@ -65,3 +65,67 @@ test("vertical resizing and unmounting clean up the global drag state", () => {
   unmount();
   expect(document.documentElement).not.toHaveAttribute("data-panel-resize-axis");
 });
+
+test("does not recreate ResizeObserver when inline max callback changes identity on parent renders", () => {
+  let constructed = 0;
+  let disconnected = 0;
+  vi.stubGlobal(
+    "ResizeObserver",
+    class {
+      constructor() {
+        constructed += 1;
+      }
+      observe() {}
+      unobserve() {}
+      disconnect() {
+        disconnected += 1;
+      }
+    },
+  );
+  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+    const size = Number.parseFloat(this.style.width) || 200;
+    return { width: size, height: size, left: 0, top: 0, right: size, bottom: size, x: 0, y: 0, toJSON() {} };
+  });
+
+  function Workspace() {
+    const pane = useRef<HTMLDivElement>(null);
+    const [size, setSize] = useState(200);
+    const [tick, setTick] = useState(0);
+    return (
+      <div>
+        <button type="button" onClick={() => setTick(value => value + 1)}>
+          父级重渲染 {tick}
+        </button>
+        <div ref={pane} style={{ width: size }} />
+        <ResizeHandle
+          axis="x"
+          label="调整面板"
+          pane={pane}
+          min={120}
+          max={() => 360 + tick * 10}
+          onResize={setSize}
+          onReset={() => setSize(200)}
+        />
+        <output>{size}</output>
+      </div>
+    );
+  }
+
+  const { unmount } = render(<Workspace />);
+  expect(constructed).toBe(1);
+  expect(disconnected).toBe(0);
+
+  fireEvent.click(screen.getByRole("button", { name: /父级重渲染/ }));
+  fireEvent.click(screen.getByRole("button", { name: /父级重渲染/ }));
+  fireEvent.click(screen.getByRole("button", { name: /父级重渲染/ }));
+  expect(constructed).toBe(1);
+  expect(disconnected).toBe(0);
+
+  // Latest max callback is still read on resize interactions.
+  fireEvent.keyDown(screen.getByRole("separator", { name: "调整面板" }), { key: "End" });
+  expect(screen.getByRole("status")).toHaveTextContent("390");
+
+  unmount();
+  expect(disconnected).toBe(1);
+  vi.unstubAllGlobals();
+});

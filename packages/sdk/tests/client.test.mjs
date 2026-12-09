@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { createCairnClient, matchesComponentSchema } from "../src/index.ts";
+import { matchesSchema } from "../src/validators.ts";
 
 test("project structure requests require revisions including grouping beside ordinary fields", () => {
   assert.equal(matchesComponentSchema("StageCreateRequest", {name:"Design",position:0,expectedProjectRevision:1}),true);
@@ -494,4 +495,126 @@ test("schedule dates use valid pure calendar dates and effort minutes reject coe
   assert.equal(matchesComponentSchema("ScheduledTask",{...row,startDate:"2024-02-29"}),true);
   for(const remainingEffortMinutes of [-1,true,1.5,2147483648])assert.equal(matchesComponentSchema("TaskUpdateRequest",{expectedRevision:1,remainingEffortMinutes}),false);
   assert.equal(matchesComponentSchema("TaskUpdateRequest",{expectedRevision:1,remainingEffortMinutes:0,estimatedEffortMinutes:null}),true);
+});
+
+test("runtime validator enforces array minItems and maxItems bounds", () => {
+  const capacityBase = { expectedProjectRevision: 1, dailyCapacityMinutes: 480 };
+  assert.equal(matchesComponentSchema("ProjectCapacityUpdateRequest", { ...capacityBase, workingWeekdays: [] }), false);
+  assert.equal(matchesComponentSchema("ProjectCapacityUpdateRequest", { ...capacityBase, workingWeekdays: [1] }), true);
+  assert.equal(
+    matchesComponentSchema("ProjectCapacityUpdateRequest", { ...capacityBase, workingWeekdays: [1, 2, 3, 4, 5, 6, 7] }),
+    true,
+  );
+  assert.equal(
+    matchesComponentSchema("ProjectCapacityUpdateRequest", { ...capacityBase, workingWeekdays: [1, 2, 3, 4, 5, 6, 7, 1] }),
+    false,
+  );
+
+  assert.equal(matchesComponentSchema("KnowledgeAnswerParagraph", { text: "Grounded", citationIds: [] }), false);
+  assert.equal(
+    matchesComponentSchema("KnowledgeAnswerParagraph", {
+      text: "Grounded",
+      citationIds: ["S1", "S2", "S3", "S4", "S5", "S6"],
+    }),
+    true,
+  );
+  assert.equal(
+    matchesComponentSchema("KnowledgeAnswerParagraph", {
+      text: "Grounded",
+      citationIds: ["S1", "S2", "S3", "S4", "S5", "S6", "S7"],
+    }),
+    false,
+  );
+
+  assert.equal(matchesSchema({ type: "array", minItems: 0, maxItems: 0 }, []), true);
+  assert.equal(matchesSchema({ type: "array", minItems: 0, maxItems: 0 }, ["x"]), false);
+});
+
+test("runtime validator enforces schema-valued additionalProperties on map objects", () => {
+  const uploadBase = {
+    uploadId: "00000000-0000-4000-8000-000000005001",
+    itemId: "00000000-0000-4000-8000-000000005002",
+    url: "https://storage.cairn.test/upload",
+    expiresAt: "2026-10-26T09:00:00Z",
+  };
+  assert.equal(matchesComponentSchema("UploadInstruction", { ...uploadBase, headers: {} }), true);
+  assert.equal(
+    matchesComponentSchema("UploadInstruction", {
+      ...uploadBase,
+      headers: { "Content-Type": "text/markdown", "X-Amz-Meta-Tag": "v1" },
+    }),
+    true,
+  );
+  assert.equal(
+    matchesComponentSchema("UploadInstruction", { ...uploadBase, headers: { "Content-Length": 128 } }),
+    false,
+  );
+  assert.equal(
+    matchesComponentSchema("UploadInstruction", { ...uploadBase, headers: { "X-Null": null } }),
+    false,
+  );
+
+  const mixedSchema = {
+    type: "object",
+    properties: {
+      count: { type: "integer" },
+    },
+    required: ["count"],
+    additionalProperties: { type: "string", format: "uuid" },
+  };
+  assert.equal(
+    matchesSchema(mixedSchema, {
+      count: 2,
+      stageA: "00000000-0000-4000-8000-000000006001",
+      toString: "00000000-0000-4000-8000-000000006002",
+    }),
+    true,
+  );
+  assert.equal(matchesSchema(mixedSchema, { count: 2, stageA: "not-a-uuid" }), false);
+  assert.equal(matchesSchema(mixedSchema, { count: "00000000-0000-4000-8000-000000006001" }), false);
+});
+
+test("runtime validator handles enum and const even when type is omitted", () => {
+  const typelessEnum = { enum: ["draft", 1, null] };
+  assert.equal(matchesSchema(typelessEnum, "draft"), true);
+  assert.equal(matchesSchema(typelessEnum, 1), true);
+  assert.equal(matchesSchema(typelessEnum, null), true);
+  assert.equal(matchesSchema(typelessEnum, "other"), false);
+  assert.equal(matchesSchema(typelessEnum, false), false);
+
+  assert.equal(matchesSchema({ const: "v1" }, "v1"), true);
+  assert.equal(matchesSchema({ const: "v1" }, "v2"), false);
+  assert.equal(matchesSchema({ const: null }, null), true);
+  assert.equal(matchesSchema({ const: null }, undefined), false);
+  assert.equal(matchesSchema({ const: 42 }, 42), true);
+  assert.equal(matchesSchema({ const: 42 }, "42"), false);
+
+  assert.equal(matchesSchema({ enum: ["a", 1], type: "string" }, "a"), true);
+  assert.equal(matchesSchema({ enum: ["a", 1], type: "string" }, 1), false);
+  assert.equal(matchesSchema({ const: "x", type: "unknown-type" }, "x"), false);
+});
+
+test("runtime validator caches compiled pattern regular expressions", () => {
+  const pattern = "^cache-probe-[0-9]{3}$";
+  const schema = { type: "string", pattern };
+  const OriginalRegExp = globalThis.RegExp;
+  let compilations = 0;
+
+  globalThis.RegExp = new Proxy(OriginalRegExp, {
+    construct(target, args, newTarget) {
+      if (args[0] === pattern) compilations += 1;
+      return Reflect.construct(target, args, newTarget);
+    },
+  });
+
+  try {
+    assert.equal(matchesSchema(schema, "cache-probe-001"), true);
+    assert.equal(matchesSchema(schema, "cache-probe-999"), true);
+    assert.equal(matchesSchema(schema, "cache-probe-abc"), false);
+    assert.equal(matchesSchema(schema, "cache-probe-1234"), false);
+  } finally {
+    globalThis.RegExp = OriginalRegExp;
+  }
+
+  assert.equal(compilations, 1);
 });

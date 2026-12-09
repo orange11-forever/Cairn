@@ -2,6 +2,7 @@ import base64
 import json
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
+from typing import Any
 from unittest.mock import MagicMock, Mock
 from uuid import UUID, uuid4
 
@@ -220,9 +221,10 @@ def test_project_events_rejects_control_line_injection_before_streaming() -> Non
     assert "attacker" not in response.text
 
 
-def test_project_event_openapi_declares_json_internal_error_and_sse_success() -> None:
-    with _test_client(identity=_identity(uuid4()), session=MagicMock(spec=Session)) as client:
-        operation = client.get("/openapi.json").json()["paths"]["/api/v1/projects/{project_id}/events"]["get"]
+def test_project_event_openapi_declares_json_internal_error_and_sse_success(
+    default_openapi_schema: dict[str, Any],
+) -> None:
+    operation = default_openapi_schema["paths"]["/api/v1/projects/{project_id}/events"]["get"]
 
     assert operation["responses"]["200"]["content"] == {"text/event-stream": {}}
     assert operation["responses"]["500"]["content"] == {

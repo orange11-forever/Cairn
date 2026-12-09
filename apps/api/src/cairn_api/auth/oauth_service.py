@@ -73,25 +73,28 @@ class OAuthService:
         self.session = session
         self.settings = settings
 
-    def _current(self, token: str | None, *, recent: bool = False) -> SessionRecord:
+    def _current(
+        self, token: str | None, *, recent: bool = False, for_update: bool = True
+    ) -> SessionRecord:
         if not token or not token.isascii() or len(token) > 512:
             raise problem("oauth_session_invalid", "请重新登录后管理登录方式", 401)
         record = get_session_record(self.session, digest_token(token))
         if record is None:
             raise problem("oauth_session_invalid", "请重新登录后管理登录方式", 401)
-        # All link/unlink/login operations serialize on the owning user before session.
-        self.session.scalar(
-            select(User)
-            .where(User.id == record.user.id)
-            .with_for_update()
-            .execution_options(populate_existing=True)
-        )
-        self.session.scalar(
-            select(AuthSession)
-            .where(AuthSession.id == record.auth_session.id)
-            .with_for_update()
-            .execution_options(populate_existing=True)
-        )
+        if for_update:
+            # All link/unlink/login operations serialize on the owning user before session.
+            self.session.scalar(
+                select(User)
+                .where(User.id == record.user.id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+            self.session.scalar(
+                select(AuthSession)
+                .where(AuthSession.id == record.auth_session.id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
         if not AuthService.record_is_valid(
             record, csrf_token=derive_csrf_token(token, self.settings.csrf_secret.encode())
         ):
@@ -475,7 +478,7 @@ class OAuthService:
     def identities(self, session_token: str | None) -> LinkedIdentitiesResponse:
         with self.session.begin():
             try:
-                record = self._current(session_token)
+                record = self._current(session_token, for_update=False)
             except ApiProblem:
                 raise problem("session_invalid", "会话无效或已过期", 401) from None
             identities = self.session.scalars(

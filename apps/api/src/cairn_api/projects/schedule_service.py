@@ -1,6 +1,8 @@
 from datetime import UTC, date, datetime
 from uuid import UUID
 
+from sqlalchemy import text
+
 from cairn_api.auth.schemas import IdentityContextResponse
 from cairn_api.auth.service import RequestAuditContext
 from cairn_api.authorization.types import ProjectPermission
@@ -62,7 +64,10 @@ class ProjectScheduleService(ProjectGraphService):
         start_date: date,
     ) -> ProjectScheduleResponse:
         with self._session.begin():
-            project = self._locked_read_project(identity, project_id)
+            self._session.execute(
+                text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            )
+            project = self._read_project(identity, project_id)
             tasks, edges = self._tasks_and_dependencies(identity, project_id)
             inputs = [ScheduleTaskInput.model_validate(task) for task in tasks]
             calculation = calculate_schedule(
@@ -80,7 +85,7 @@ class ProjectScheduleService(ProjectGraphService):
                 tasks=inputs,
                 dependencies=[DependencyResponse.model_validate(edge) for edge in edges],
                 canWrite=self._policy.find_project(
-                    identity, project_id, ProjectPermission.WRITE, for_update=True
+                    identity, project_id, ProjectPermission.WRITE
                 )
                 is not None,
                 assumptions=ASSUMPTIONS,

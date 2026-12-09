@@ -28,8 +28,15 @@ router = APIRouter(prefix="/api/v1/agent-dialogue", tags=["project-operations"])
 def dialogue_service(request: Request, identity: CurrentIdentity, session: SessionDependency,
                      audit: AuditContext, settings: SettingsDependency,
                      models: AnswerModelsDependency) -> AgentDialogueService:
-    return AgentDialogueService(session, identity, request.cookies.get(settings.session_cookie_name),
-                                audit, answer_models=models)
+    return AgentDialogueService(
+        session,
+        identity,
+        request.cookies.get(settings.session_cookie_name),
+        audit,
+        answer_models=models,
+        user_limit=settings.search_user_limit_per_minute,
+        org_limit=settings.search_org_limit_per_minute,
+    )
 
 
 Service = Annotated[AgentDialogueService, Depends(dialogue_service)]

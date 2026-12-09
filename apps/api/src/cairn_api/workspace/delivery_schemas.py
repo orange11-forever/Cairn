@@ -7,6 +7,7 @@ from cairn_api.workspace.schemas import WorkspaceModel
 Sha = Annotated[str, Field(pattern=r'^(?:[0-9a-f]{40}|[0-9a-f]{64})$')]
 Digest = Annotated[str, Field(pattern=r'^[0-9a-f]{64}$')]
 BranchName = Annotated[str, Field(min_length=1, max_length=1024, pattern=r'^[^\x00-\x20\x7f\\~^:?*\[]+$')]
+GITHUB_PR_URL_PATTERN = r'^https://github\.com/[A-Za-z0-9-]+/[A-Za-z0-9_.-]+/pull/[1-9][0-9]*$'
 
 
 class RemoteTarget(WorkspaceModel):
@@ -35,7 +36,7 @@ class CodingDeliveryState(WorkspaceModel):
     author_email: str | None = None
     target: RemoteTarget | None = None
     pr_number: int | None = None
-    pr_url: str | None = Field(default=None, pattern=r'^https://github\.com/[A-Za-z0-9-]+/[A-Za-z0-9_.-]+/pull/[1-9][0-9]*$')
+    pr_url: str | None = Field(default=None, pattern=GITHUB_PR_URL_PATTERN)
     pr_state: Literal['open', 'closed'] | None = None
     pr_draft: bool | None = None
     error: str | None = None

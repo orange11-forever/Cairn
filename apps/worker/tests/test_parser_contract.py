@@ -1,4 +1,5 @@
 import json
+import logging
 import math
 import tracemalloc
 import unicodedata
@@ -155,17 +156,27 @@ class _MalformedBlockParser(DocumentParser):
         return [self._block]
 
 
-def test_parser_exceptions_become_permanent_safe_failures() -> None:
-    """Break caught: parser diagnostics must never persist source text or enter retries."""
+def test_parser_exceptions_become_permanent_safe_failures(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Break caught: parser diagnostics must never persist or log raw source text or retry."""
     source_text = "private source 文档"
 
-    with pytest.raises(WorkerFailure) as caught:
+    with (
+        caplog.at_level(logging.WARNING, logger="cairn_worker.parsers"),
+        pytest.raises(WorkerFailure) as caught,
+    ):
         _ExplodingParser().parse(BytesIO(source_text.encode()))
 
     assert caught.value.code == "parser_failed"
     assert caught.value.retryable is False
     assert caught.value.safe_detail == "worker handler or parser failed"
     assert source_text not in caught.value.safe_detail
+    messages = "\n".join(record.getMessage() for record in caplog.records)
+    assert "_ExplodingParser" in messages
+    assert "ValueError" in messages
+    assert "parser_failed" in messages
+    assert source_text not in messages
 
 
 def test_parser_internal_oserror_is_a_permanent_safe_parser_failure() -> None:

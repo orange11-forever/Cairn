@@ -489,12 +489,13 @@ class ProjectService:
         return DependencyResponse.model_validate(dependency)
 
     def _lock_organization(self, identity: IdentityContextResponse) -> None:
-        # Membership role changes use this same organization lock first. This also
-        # prevents opposite assignment targets in separate projects inverting locks.
+        # FOR SHARE allows concurrent mutations across distinct projects in the same
+        # organization while still conflicting with OrganizationService's FOR NO KEY
+        # UPDATE during membership role changes (FOR KEY SHARE would not conflict).
         current = self._session.scalar(
             select(Organization.id)
             .where(Organization.id == identity.organization.id)
-            .with_for_update(key_share=True)
+            .with_for_update(read=True)
         )
         if current is None:
             raise _not_found()
@@ -600,7 +601,7 @@ class ProjectService:
         member = self._session.scalar(
             task_repository.member_statement(identity.organization.id, project_id)
             .where(Membership.user_id == user_id)
-            .with_for_update(of=Membership)
+            .with_for_update(read=True, of=Membership)
         )
         active = (
             self._session.scalar(
@@ -711,10 +712,7 @@ class ProjectService:
         self, *, identity: IdentityContextResponse, task_id: UUID, cursor: str | None, limit: int
     ) -> DependencyPage:
         _validate_limit(limit)
-        task = self.get_task(identity=identity, task_id=task_id)
-        self._policy.require_project(
-            identity, task.project_id, ProjectPermission.READ, for_update=True
-        )
+        self.get_task(identity=identity, task_id=task_id)
         rows, next_cursor = task_repository.list_dependencies(
             self._session,
             org_id=identity.organization.id,

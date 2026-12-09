@@ -5,7 +5,11 @@ from uuid import UUID
 from pydantic import Field, field_validator
 
 from cairn_api.knowledge.answer_models import AnswerModelOption
-from cairn_api.workspace.delivery_schemas import CodingDeliveryState, DeliveryPhase
+from cairn_api.workspace.delivery_schemas import (
+    GITHUB_PR_URL_PATTERN,
+    CodingDeliveryState,
+    DeliveryPhase,
+)
 from cairn_api.workspace.schemas import WorkspaceModel
 
 
@@ -171,7 +175,7 @@ class CodingRunSummary(WorkspaceModel):
     changed_files: int
     depends_on: UUID | None
     delivery_phase: DeliveryPhase | None = None
-    pr_url: str | None = None
+    pr_url: str | None = Field(default=None, pattern=GITHUB_PR_URL_PATTERN)
 
 
 class CodingOverview(WorkspaceModel):

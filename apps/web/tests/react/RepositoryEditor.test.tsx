@@ -2,10 +2,11 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { useState } from 'react';
-import { MemoryRouter } from 'react-router-dom';
+import { MemoryRouter, useLocation } from 'react-router-dom';
 import { afterEach, expect, test, vi } from 'vitest';
-import { SessionProvider } from '../../src/session/SessionContext.tsx';
+import { SessionProvider, useSession } from '../../src/session/SessionContext.tsx';
 import { RepositoryEditorPanel } from '../../src/components/code/RepositoryEditorPanel.tsx';
+import { useEditorDirty, useEditorSession } from '../../src/components/code/editorSession.ts';
 vi.mock('../../src/components/code/MonacoEditor.tsx', () => ({ default: ({value,original,onChange}: {value:string;original?:string;onChange?:(v:string)=>void}) => original === undefined ? <textarea aria-label="代码编辑器" value={value} onChange={event => onChange?.(event.target.value)} /> : <div aria-label="差异"><pre>{original}</pre><pre>{value}</pre></div> }));
 const identity={user:{id:'00000000-0000-4000-8000-000000001001',email:'demo@cairn.dev',displayName:'用户'},organization:{id:'00000000-0000-4000-8000-000000002001',name:'Cairn',slug:'cairn'},membership:{id:'00000000-0000-4000-8000-000000003001',role:'owner' as const},csrfToken:'csrf'};
 const json=(body:unknown,status=200)=>new Response(JSON.stringify(body),{status,headers:{'Content-Type':'application/json'}});
@@ -70,4 +71,106 @@ test('branch or binding change disables saving an old draft without losing it',a
  await userEvent.click(screen.getByRole('button',{name:'刷新文件与差异'}));
  expect(await screen.findByText(/此标签保留原草稿/)).toBeVisible();expect(screen.getByRole('button',{name:'保存'})).toBeDisabled();
  expect(screen.getByLabelText('代码编辑器')).toHaveValue('old repo draft');fixture.client.clear();
+});
+
+test('repository editor forwards 401 session_invalid from direct file actions to expire the session', async () => {
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+    const request = input as Request;
+    const path = new URL(request.url).pathname;
+    if (path.endsWith('/files')) return json({ workspaceId: 'b'.repeat(64), branch: 'main', paths: ['main.py'] });
+    if (path.endsWith('/changes')) return json({ workspaceId: 'b'.repeat(64), files: [] });
+    return json({ code: 'session_invalid', message: '会话已过期', traceId: 't-401' }, 401);
+  }));
+  function Probe() {
+    const { status, session } = useSession();
+    const location = useLocation();
+    return (
+      <>
+        {session && <RepositoryEditorPanel projectId="one" localPath="/repo/one" onConnection={() => {}} />}
+        <output data-testid="editor-session">{status}:{location.pathname}</output>
+      </>
+    );
+  }
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  render(
+    <MemoryRouter initialEntries={['/projects/one/code']}>
+      <QueryClientProvider client={client}>
+        <SessionProvider restoredIdentity={identity} sessionApi={{ restore: async () => identity, logout: async () => undefined }}>
+          <Probe />
+        </SessionProvider>
+      </QueryClientProvider>
+    </MemoryRouter>,
+  );
+  await userEvent.click(await screen.findByRole('button', { name: 'main.py' }));
+  await waitFor(() => expect(screen.getByTestId('editor-session')).toHaveTextContent('anonymous:/login'));
+  client.clear();
+});
+
+test('editorSession handles already-aborted signals without leaking beforeunload and useEditorDirty avoids repeated re-renders', () => {
+  const addSpy = vi.spyOn(window, 'addEventListener');
+  const aborted = new AbortController();
+  aborted.abort();
+  function AbortedProbe() {
+    const dirty = useEditorDirty(aborted.signal, 'one');
+    return <output data-testid="aborted-dirty">{String(dirty)}</output>;
+  }
+  const abortedView = render(<AbortedProbe />);
+  expect(screen.getByTestId('aborted-dirty')).toHaveTextContent('false');
+  expect(addSpy.mock.calls.filter(([type]) => type === 'beforeunload')).toHaveLength(0);
+  abortedView.unmount();
+
+  const live = new AbortController();
+  let dirtyRenders = 0;
+  function DirtyConsumer() {
+    const dirty = useEditorDirty(live.signal, 'one');
+    dirtyRenders += 1;
+    return <output data-testid="live-dirty">{String(dirty)}</output>;
+  }
+  function EditorDriver() {
+    const session = useEditorSession(live.signal, 'one');
+    return (
+      <button
+        type="button"
+        onClick={() =>
+          session.update(current => {
+            const tab = current.tabs[0];
+            if (!tab) {
+              return {
+                ...current,
+                active: 'ws:main.py',
+                tabs: [{
+                  id: 'ws:main.py',
+                  document: { workspaceId: 'ws', path: 'main.py', content: 'init', revision: 'r1' },
+                  content: 'init',
+                }],
+              };
+            }
+            return {
+              ...current,
+              tabs: [{ ...tab, content: tab.content + 'x' }],
+            };
+          })
+        }
+      >
+        编辑
+      </button>
+    );
+  }
+  const liveView = render(<><DirtyConsumer /><EditorDriver /></>);
+  expect(screen.getByTestId('live-dirty')).toHaveTextContent('false');
+  const button = screen.getByRole('button', { name: '编辑' });
+  // Open clean tab: still clean, no extra DirtyConsumer render.
+  fireEvent.click(button);
+  const rendersBeforeFirstEdit = dirtyRenders;
+  // First keystroke flips clean -> dirty (1 render).
+  fireEvent.click(button);
+  expect(screen.getByTestId('live-dirty')).toHaveTextContent('true');
+  expect(dirtyRenders).toBe(rendersBeforeFirstEdit + 1);
+  // Subsequent keystrokes keep dirty === true -> zero additional DirtyConsumer renders.
+  fireEvent.click(button);
+  fireEvent.click(button);
+  fireEvent.click(button);
+  expect(dirtyRenders).toBe(rendersBeforeFirstEdit + 1);
+  liveView.unmount();
+  live.abort();
 });

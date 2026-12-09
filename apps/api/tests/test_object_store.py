@@ -447,3 +447,73 @@ def test_store_close_and_bootstrap_failure_close_every_created_client(
     with pytest.raises(RuntimeError, match="unexpected bootstrap failure"):
         bootstrap_object_store(cast(Any, object()), allowed_origins=())
     failing_store.close.assert_called_once_with()
+
+
+def test_clients_configure_botocore_timeouts_and_bounded_retries() -> None:
+    calls: list[dict[str, Any]] = []
+
+    def client_factory(_service: str, **kwargs: Any) -> FakeS3Client:
+        calls.append(kwargs)
+        return FakeS3Client()
+
+    Boto3ObjectStore(
+        bucket="knowledge-test",
+        endpoint_url="http://minio.internal:9000",
+        public_endpoint_url="https://objects.example",
+        region="us-east-1",
+        access_key="ak",
+        secret_key="sk",
+        path_style=True,
+        client_factory=client_factory,
+    )
+
+    assert len(calls) == 2
+    for kwargs in calls:
+        cfg = kwargs["config"]
+        assert cfg.connect_timeout == 10
+        assert cfg.read_timeout == 30
+        assert cfg.retries == {"max_attempts": 2, "mode": "standard"}
+
+
+def test_stat_skips_oversized_content_length_and_caps_lying_stream(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from cairn_api.knowledge import object_store as os_module
+
+    monkeypatch.setattr(os_module, "ARCHIVE_MAX_BYTES", 1024)
+
+    # Case 1: ContentLength > limit avoids opening the stream completely.
+    internal = FakeS3Client()
+    internal.head_response = {"ContentLength": 2048, "ContentType": "application/zip"}
+    store, _, _ = _store(internal=internal)
+    oversized = store.stat(object_key="org/project/huge.zip")
+    assert oversized.size_bytes == 2048
+    assert oversized.checksum_sha256 is None
+    assert [call[0] for call in internal.calls] == ["head_object"]
+
+    # Case 2: Lying ContentLength streams endlessly -> capped at ARCHIVE_MAX_BYTES + 1 and closed.
+    class EndlessBody:
+        def __init__(self) -> None:
+            self.bytes_read = 0
+            self.closed = False
+
+        def read(self, size: int = -1) -> bytes:
+            chunk = b"x" * (size if size > 0 else 512)
+            self.bytes_read += len(chunk)
+            if self.bytes_read > 2048:
+                raise AssertionError("stream exceeded cap")
+            return chunk
+
+        def close(self) -> None:
+            self.closed = True
+
+    body = EndlessBody()
+    lying = FakeS3Client()
+    lying.head_response = {"ContentLength": 100, "ContentType": "application/zip"}
+    lying.object_body = body
+    lying_store, _, _ = _store(internal=lying)
+    result = lying_store.stat(object_key="org/project/lying.zip")
+    assert result.size_bytes == 1025
+    assert result.checksum_sha256 is None
+    assert body.bytes_read == 1025
+    assert body.closed is True

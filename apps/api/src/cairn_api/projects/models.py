@@ -211,6 +211,23 @@ class Task(Base):
             "org_id",
             "parent_task_id",
         ),
+        Index(
+            "ix_tasks_org_project_stage",
+            "org_id",
+            "project_id",
+            "stage_id",
+        ),
+        Index(
+            "ix_tasks_org_project_milestone",
+            "org_id",
+            "project_id",
+            "milestone_id",
+        ),
+        Index(
+            "ix_tasks_org_assignee",
+            "org_id",
+            "assignee_user_id",
+        ),
     )
 
     id: Mapped[UUID] = mapped_column(
@@ -286,6 +303,12 @@ class TaskDependency(Base):
             "org_id",
             "successor_task_id",
             "predecessor_task_id",
+        ),
+        Index(
+            "ix_task_dependencies_org_project",
+            "org_id",
+            "project_id",
+            "id",
         ),
     )
 

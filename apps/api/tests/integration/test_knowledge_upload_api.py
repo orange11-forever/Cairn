@@ -10,10 +10,8 @@ from uuid import UUID, uuid4
 import httpx
 import pytest
 from cairn_api.audit.models import AuditLog
-from cairn_api.auth.schemas import IdentityContextResponse
 from cairn_api.authorization.models import ResourceAclEntry
-from cairn_api.authorization.policy import AuthorizationPolicy
-from cairn_api.authorization.types import MembershipRole, ProjectPermission
+from cairn_api.authorization.types import MembershipRole
 from cairn_api.db.session import Database
 from cairn_api.knowledge import repository
 from cairn_api.knowledge.models import (
@@ -32,7 +30,7 @@ from cairn_api.knowledge.object_store import (
     ObjectStat,
     ObjectStoreUnavailable,
 )
-from cairn_api.projects.models import OutboxEvent, Project
+from cairn_api.projects.models import OutboxEvent
 from fastapi.testclient import TestClient
 from httpx2 import Response
 from sqlalchemy import func, select
@@ -489,7 +487,6 @@ def test_complete_upload_is_persisted_and_idempotent_for_files_and_archives(
 
 @pytest.mark.integration
 def test_concurrent_complete_requests_return_one_identical_result(
-    monkeypatch: pytest.MonkeyPatch,
     database: Database,
     test_database_url: str,
 ) -> None:
@@ -530,47 +527,18 @@ def test_concurrent_complete_requests_return_one_identical_result(
             content_type=str(intent["mediaType"]),
             checksum_sha256=str(intent["sha256"]),
         )
-        original_require_project = AuthorizationPolicy.require_project
-        policy_lock = threading.Lock()
-        second_policy_call = threading.Event()
-        locked_policy_calls = 0
-
-        def observe_require_project(
-            policy: AuthorizationPolicy,
-            identity: IdentityContextResponse,
-            requested_project_id: UUID,
-            required: ProjectPermission,
-            *,
-            for_update: bool = False,
-        ) -> Project:
-            nonlocal locked_policy_calls
-            if for_update:
-                with policy_lock:
-                    locked_policy_calls += 1
-                    if locked_policy_calls == 2:
-                        second_policy_call.set()
-            return original_require_project(
-                policy,
-                identity,
-                requested_project_id,
-                required,
-                for_update=for_update,
-            )
-
-        monkeypatch.setattr(AuthorizationPolicy, "require_project", observe_require_project)
         path = f"/api/v1/projects/{project_id}/knowledge/uploads/{upload_id}/complete"
         with ThreadPoolExecutor(max_workers=2) as executor:
             first_future = executor.submit(first_client.post, path)
             assert store.first_stat_entered.wait(timeout=10)
-            second_future = executor.submit(second_client.post, path)
-            assert second_policy_call.wait(timeout=10)
+            # Object-store stat runs outside DB locks, so a concurrent completion finishes cleanly.
+            second = executor.submit(second_client.post, path).result(timeout=10)
             store.release_first_stat.set()
             first = first_future.result(timeout=10)
-            second = second_future.result(timeout=10)
 
     assert first.status_code == second.status_code == 200
     assert first.json() == second.json()
-    assert store.stat_calls == [object_key]
+    assert store.stat_calls == [object_key, object_key]
     with database.session_factory() as session:
         for model in (KnowledgeResource, KnowledgeResourceVersion, IngestionJob):
             assert (

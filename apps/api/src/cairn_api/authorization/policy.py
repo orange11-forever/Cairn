@@ -6,6 +6,7 @@ from sqlalchemy import false, select, true
 from sqlalchemy.orm import Session
 from sqlalchemy.sql.elements import ColumnElement
 
+from cairn_api.auth.models import User
 from cairn_api.auth.schemas import IdentityContextResponse
 from cairn_api.authorization import repository
 from cairn_api.authorization.types import (
@@ -159,8 +160,32 @@ class AuthorizationPolicy:
         required: ProjectPermission,
         *,
         for_update: bool = False,
+        verify_live_actor: bool = False,
     ) -> Project:
-        project = self.find_project(identity, project_id, required, for_update=for_update)
+        effective_identity = identity
+        if verify_live_actor:
+            if (
+                self._session.scalar(select(User.is_active).where(User.id == identity.user.id))
+                is not True
+            ):
+                raise ApiProblem(
+                    status_code=401, code="session_invalid", message="会话无效或已过期"
+                )
+            role = repository.get_current_membership_role(
+                self._session,
+                org_id=identity.organization.id,
+                membership_id=identity.membership.id,
+                user_id=identity.user.id,
+                for_update=for_update,
+            )
+            if role is None:
+                raise ApiProblem(status_code=404, code="not_found", message="资源不存在")
+            effective_identity = identity.model_copy(
+                update={"membership": identity.membership.model_copy(update={"role": role})}
+            )
+        project = self.find_project(
+            effective_identity, project_id, required, for_update=for_update
+        )
         if project is None:
             raise ApiProblem(status_code=404, code="not_found", message="资源不存在")
         return project

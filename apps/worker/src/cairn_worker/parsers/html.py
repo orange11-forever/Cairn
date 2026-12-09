@@ -22,6 +22,35 @@ from cairn_worker.parsers.limits import (
 _NONVISIBLE_ELEMENTS = ("script", "style", "noscript", "svg", "template")
 _STRUCTURAL_ELEMENTS = ("h1", "h2", "h3", "h4", "h5", "h6", "p", "li", "pre", "code", "table")
 _BLOCK_DESCENDANTS = ("h1", "h2", "h3", "h4", "h5", "h6", "p", "li", "pre", "table")
+_CELL_BLOCK_TAGS = frozenset(
+    {
+        "h1",
+        "h2",
+        "h3",
+        "h4",
+        "h5",
+        "h6",
+        "p",
+        "li",
+        "pre",
+        "div",
+        "blockquote",
+        "ul",
+        "ol",
+        "dl",
+        "dt",
+        "dd",
+        "section",
+        "article",
+        "header",
+        "footer",
+        "aside",
+        "main",
+        "figure",
+        "figcaption",
+        "hr",
+    }
+)
 _HIDDEN_STYLE = re.compile(
     r"(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*hidden)"
     r"(?:\s*!important)?\s*(?:;|$)",
@@ -54,13 +83,49 @@ def _plain_text(element: Tag) -> str:
     return normalize_parser_text(_inline_text(element)).strip()
 
 
+def _cell_text(cell: Tag) -> str:
+    segments: list[str] = []
+    inline: list[str] = []
+
+    def flush_inline() -> None:
+        if not inline:
+            return
+        text = normalize_parser_text("".join(inline)).strip()
+        inline.clear()
+        if text:
+            segments.append(text)
+
+    def walk(element: Tag) -> None:
+        for child in element.children:
+            if isinstance(child, NavigableString) and not isinstance(
+                child, PreformattedString
+            ):
+                inline.append(str(child))
+            elif isinstance(child, Tag):
+                if child.name == "table":
+                    flush_inline()
+                    continue
+                if child.name == "br":
+                    inline.append("\n")
+                elif child.name in _CELL_BLOCK_TAGS:
+                    flush_inline()
+                    walk(child)
+                    flush_inline()
+                else:
+                    walk(child)
+
+    walk(cell)
+    flush_inline()
+    return "\n".join(segments)
+
+
 def _table_text(table: Tag) -> str:
     rows: list[str] = []
     for row in table.find_all("tr"):
         if row.find_parent("table") is not table:
             continue
         cells = [
-            _plain_text(cell)
+            _cell_text(cell)
             for cell in row.find_all(("th", "td"), recursive=False)
         ]
         if any(cells):
@@ -114,7 +179,7 @@ class HtmlParser(DocumentParser):
         heading_path: list[str] = []
         for element in soup.find_all(_STRUCTURAL_ELEMENTS):
             name = element.name
-            if name in {"p", "li", "pre", "code"} and element.find_parent("table") is not None:
+            if name != "table" and element.find_parent("table") is not None:
                 continue
             if name == "code" and element.find_parent(
                 ("pre", "p", "li", "h1", "h2", "h3", "h4", "h5", "h6")

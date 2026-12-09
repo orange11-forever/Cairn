@@ -1,6 +1,7 @@
 import hashlib
 import hmac
 import json
+import logging
 import math
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
@@ -30,6 +31,7 @@ from cairn_api.knowledge.search_repository import RankedCandidate
 
 STAGE_3A_EMBEDDING_DIMENSIONS = 1024
 MAX_EMBEDDING_RESPONSE_BYTES = 2 * 1024 * 1024
+logger = logging.getLogger(__name__)
 
 
 class EmbeddingUnavailable(Exception):
@@ -296,7 +298,7 @@ class KnowledgeSearchService:
                 raise _embedding_problem()
             typed_index_config = cast(dict[str, object], index_config)
             if (
-                typed_index_config.get("strategy") != "exact"
+                typed_index_config.get("strategy") not in {"exact", "hnsw"}
                 or typed_index_config.get("candidateLimit")
                 != search_repository.SEARCH_CANDIDATE_LIMIT
             ):
@@ -325,7 +327,12 @@ class KnowledgeSearchService:
         except DATABASE_UNAVAILABLE_ERRORS:
             raise
         # This trust boundary must discard provider/driver exception text and parameters.
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "Knowledge operation search failed (%s)",
+                type(exc).__name__,
+                extra={"request_id": audit.trace_id},
+            )
             raise ApiProblem(
                 status_code=500,
                 code="internal_error",
@@ -352,7 +359,6 @@ class KnowledgeSearchService:
                 identity,
                 project_id,
                 ProjectPermission.READ,
-                for_update=True,
             )
             self._reserve(
                 org_id=identity.organization.id,
@@ -372,7 +378,7 @@ class KnowledgeSearchService:
                 identity,
                 project_id,
                 ProjectPermission.READ,
-                for_update=True,
+                verify_live_actor=True,
             )
             access_filter = self._policy.project_filter(
                 identity,

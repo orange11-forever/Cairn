@@ -1,7 +1,9 @@
 import json
 import math
 from collections.abc import Callable, Sequence
+from contextlib import suppress
 from datetime import timedelta
+from http.client import HTTPException
 from typing import TYPE_CHECKING, Any, Protocol, cast
 from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
@@ -12,7 +14,9 @@ if TYPE_CHECKING:
     from cairn_api.settings import Settings
 
 MAX_EMBEDDING_RESPONSE_BYTES = 2 * 1024 * 1024
-_MAX_RETRY_AFTER_SECONDS = str(timedelta.max.days * 86_400 + timedelta.max.seconds)
+_MAX_RETRY_AFTER_SECONDS = 3600
+_MAX_RETRY_AFTER_DIGITS = str(_MAX_RETRY_AFTER_SECONDS)
+_NON_RETRYABLE_HTTP_STATUSES = frozenset({400, 401, 403, 404})
 
 
 class EmbeddingClient(Protocol):
@@ -32,14 +36,18 @@ def _unavailable(*, retry_after: timedelta | None = None) -> WorkerFailure:
 
 
 def _retry_after(error: HTTPError) -> timedelta | None:
-    value = error.headers.get("Retry-After")
+    try:
+        value = error.headers.get("Retry-After")
+    except (AttributeError, TypeError):
+        return None
     if value is None or not value.isascii() or not value.isdecimal():
         return None
     normalized = value.lstrip("0") or "0"
-    if len(normalized) > len(_MAX_RETRY_AFTER_SECONDS) or (
-        len(normalized) == len(_MAX_RETRY_AFTER_SECONDS) and normalized > _MAX_RETRY_AFTER_SECONDS
+    if len(normalized) > len(_MAX_RETRY_AFTER_DIGITS) or (
+        len(normalized) == len(_MAX_RETRY_AFTER_DIGITS)
+        and normalized > _MAX_RETRY_AFTER_DIGITS
     ):
-        return timedelta.max
+        return timedelta(seconds=_MAX_RETRY_AFTER_SECONDS)
     return timedelta(seconds=int(normalized))
 
 
@@ -66,7 +74,7 @@ def _parse_vector(value: object, dimensions: int) -> list[float]:
 def load_embedding_response(response: Any) -> object:
     try:
         payload = response.read(MAX_EMBEDDING_RESPONSE_BYTES + 1)
-    except (OSError, TimeoutError):
+    except (HTTPException, OSError, TimeoutError):
         raise _unavailable() from None
     if not isinstance(payload, bytes) or len(payload) > MAX_EMBEDDING_RESPONSE_BYTES:
         raise _unavailable()
@@ -180,8 +188,27 @@ class OpenAIEmbeddingClient:
             with opener.open(request, timeout=self._timeout_seconds) as response:
                 body = load_embedding_response(response)
         except HTTPError as error:
-            raise _unavailable(retry_after=_retry_after(error)) from None
-        except (URLError, OSError, TimeoutError, UnicodeError, ValueError, TypeError):
+            try:
+                retryable = error.code not in _NON_RETRYABLE_HTTP_STATUSES
+                retry_after = _retry_after(error) if retryable else None
+            finally:
+                with suppress(Exception):
+                    error.close()
+            raise WorkerFailure(
+                "embedding_unavailable",
+                "",
+                retryable=retryable,
+                retry_after=retry_after,
+            ) from None
+        except (
+            HTTPException,
+            URLError,
+            OSError,
+            TimeoutError,
+            UnicodeError,
+            ValueError,
+            TypeError,
+        ):
             raise _unavailable() from None
         return parse_embedding_response(
             body,

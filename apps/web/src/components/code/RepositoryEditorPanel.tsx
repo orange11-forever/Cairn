@@ -10,7 +10,7 @@ import {
   Settings2,
   X,
 } from "lucide-react";
-import { lazy, Suspense, useEffect, useRef, useState, type CSSProperties } from "react";
+import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 
 import {
   fetchFileDiff,
@@ -38,17 +38,16 @@ type Comparison = {
   label?: string;
 };
 
-function FileTree({
-  paths,
-  prefix = "",
-  selected,
-  open,
-}: {
-  paths: string[];
-  prefix?: string;
-  selected?: string;
-  open: (path: string) => void;
-}) {
+interface FileTreeFolder {
+  name: string;
+  prefix: string;
+  folders: FileTreeFolder[];
+  files: string[];
+}
+
+const EMPTY_PATHS: readonly string[] = [];
+
+function buildTree(paths: readonly string[], prefix = ""): FileTreeFolder {
   const groups = new Map<string, string[]>();
   const files: string[] = [];
   for (const path of paths) {
@@ -58,29 +57,54 @@ function FileTree({
       files.push(path);
     } else {
       const name = rest.slice(0, slash);
-      groups.set(name, [...(groups.get(name) ?? []), path]);
+      let children = groups.get(name);
+      if (children === undefined) {
+        children = [];
+        groups.set(name, children);
+      }
+      children.push(path);
     }
   }
+  const folders: FileTreeFolder[] = [];
+  for (const [name, children] of groups) {
+    folders.push(buildTree(children, `${prefix}${name}/`));
+  }
+  return {
+    name: prefix === "" ? "" : (prefix.slice(0, -1).split("/").pop() ?? ""),
+    prefix,
+    folders,
+    files,
+  };
+}
+
+const FileTree = memo(function FileTree({
+  node,
+  selected,
+  open,
+}: {
+  node: FileTreeFolder;
+  selected?: string;
+  open: (path: string) => void;
+}) {
   return (
     <ul className="code-tree">
-      {[...groups].map(([name, children]) => (
-        <li key={name}>
-          <details open={prefix === ""}>
+      {node.folders.map(folder => (
+        <li key={folder.name}>
+          <details open={node.prefix === ""}>
             <summary>
               <ChevronRight size={12} aria-hidden="true" />
               <Folder size={14} aria-hidden="true" />
-              {name}
+              {folder.name}
             </summary>
             <FileTree
-              paths={children}
-              prefix={`${prefix}${name}/`}
-              selected={selected}
+              node={folder}
+              selected={selected?.startsWith(folder.prefix) ? selected : undefined}
               open={open}
             />
           </details>
         </li>
       ))}
-      {files.map(path => (
+      {node.files.map(path => (
         <li key={path}>
           <button
             type="button"
@@ -89,13 +113,13 @@ function FileTree({
             onClick={() => open(path)}
           >
             <FileCode2 size={14} aria-hidden="true" />
-            <span>{path.slice(prefix.length)}</span>
+            <span>{path.slice(node.prefix.length)}</span>
           </button>
         </li>
       ))}
     </ul>
   );
-}
+});
 
 export function RepositoryEditorPanel({
   projectId,
@@ -112,7 +136,9 @@ export function RepositoryEditorPanel({
   agentComparison?: AgentComparison | null;
   refreshVersion?: string | null;
 }) {
-  const { session } = useSession();
+  const { session, reportSessionError } = useSession();
+  const reportSessionErrorRef = useRef(reportSessionError);
+  reportSessionErrorRef.current = reportSessionError;
   const state = useEditorSession(session!.signal, projectId);
   const queryClient = useQueryClient();
   const [filter, setFilter] = useState("");
@@ -171,6 +197,7 @@ export function RepositoryEditorPanel({
           }));
         } catch (failure) {
           if (!signal.aborted) {
+            reportSessionErrorRef.current(failure, signal);
             setError(
               failure instanceof Error
                 ? failure.message
@@ -219,6 +246,7 @@ export function RepositoryEditorPanel({
       await run();
     } catch (failure) {
       if (!session!.signal.aborted) {
+        reportSessionError(failure, session!.signal);
         const message = failure instanceof Error ? failure.message : "操作失败";
         setError(message);
         log(message);
@@ -374,8 +402,19 @@ export function RepositoryEditorPanel({
     setComparison(null);
   }
 
-  const visiblePaths =
-    tree.data?.paths.filter(path => path.toLowerCase().includes(filter.toLowerCase())) ?? [];
+  const openRef = useRef(open);
+  openRef.current = open;
+  const handleOpen = useCallback((path: string) => {
+    openRef.current(path);
+  }, []);
+
+  const allPaths = tree.data?.paths ?? EMPTY_PATHS;
+  const visiblePaths = useMemo(() => {
+    if (!filter) return allPaths;
+    const query = filter.toLowerCase();
+    return allPaths.filter(path => path.toLowerCase().includes(query));
+  }, [allPaths, filter]);
+  const fileTree = useMemo(() => buildTree(allPaths), [allPaths]);
   const rootName = localPath.split(/[\\/]/).filter(Boolean).pop() ?? localPath;
 
   return (
@@ -490,7 +529,7 @@ export function RepositoryEditorPanel({
                   ))}
                 </ul>
               ) : (
-                <FileTree paths={visiblePaths} selected={draft?.document.path} open={open} />
+                <FileTree node={fileTree} selected={draft?.document.path} open={handleOpen} />
               )}
             </div>
             {tree.isPending ? (

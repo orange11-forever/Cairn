@@ -1,5 +1,7 @@
 """Windows desktop supervisor: one private database, API and ingestion worker."""
 
+from __future__ import annotations
+
 import argparse
 import json
 import logging
@@ -10,22 +12,57 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path
+from typing import IO, TYPE_CHECKING, Any, TypedDict, cast
 
-from cairn_desktop.data import DataLock, backup_data, restore_data, validate_data_directory
+from cairn_desktop.data import (
+    SETTINGS_SECRET_KEYS,
+    DataLock,
+    backup_data,
+    is_valid_settings,
+    restore_data,
+    validate_data_directory,
+)
+
+if TYPE_CHECKING:
+    from cairn_api.knowledge.models import JobKind
+    from cairn_api.knowledge.object_store import ObjectStore
+    from cairn_api.settings import Settings
+    from cairn_worker.runner import JobHandler, SessionFactory, WorkerRuntime
+    from fastapi import FastAPI
+    from pydantic_settings import BaseSettings, PydanticBaseSettingsSource
+
+    from cairn_desktop.models import DesktopModels
 
 logger = logging.getLogger(__name__)
+def _creation_flags() -> int:
+    return 0x08000000 if sys.platform == "win32" else 0
 
 
-def run_command(arguments, log, *, timeout=90):
+class DesktopSettingsFile(TypedDict):
+    version: int
+    databasePassword: str
+    csrfSecret: str
+    rateLimitSecret: str
+    searchSecret: str
+    objectSecret: str
+
+
+def run_command(
+    arguments: Sequence[str | Path],
+    log: IO[str] | None,
+    *,
+    timeout: float = 90,
+) -> None:
     result = subprocess.run(
         [str(value) for value in arguments],
         stdout=log,
         stderr=log,
         stdin=subprocess.DEVNULL,
         timeout=timeout,
-        creationflags=0x08000000,
+        creationflags=_creation_flags(),
         check=False,
     )
     if result.returncode:
@@ -34,13 +71,15 @@ def run_command(arguments, log, *, timeout=90):
         )
 
 
-def protect_directory(directory: Path):
+def protect_directory(directory: Path) -> None:
     directory.mkdir(parents=True, exist_ok=True)
     # Limit this app-owned directory to its current user, SYSTEM and administrators.
     import csv
 
     identity = subprocess.check_output(
-        ["whoami", "/user", "/fo", "csv", "/nh"], creationflags=0x08000000, text=True
+        ["whoami", "/user", "/fo", "csv", "/nh"],
+        creationflags=_creation_flags(),
+        text=True,
     )
     sid = next(csv.reader([identity.strip()]))[1]
     subprocess.run(
@@ -56,61 +95,43 @@ def protect_directory(directory: Path):
         check=True,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
-        creationflags=0x08000000,
+        creationflags=_creation_flags(),
     )
 
 
-def load_settings(directory: Path):
+def load_settings(directory: Path) -> DesktopSettingsFile:
     path = directory / "settings.json"
     if not path.exists():
         if (directory / "postgres" / "PG_VERSION").exists():
             raise RuntimeError("Existing database has no settings.json; restore a complete backup")
-        values = {
+        generated: dict[str, object] = {
             "version": 1,
-            **{
-                name: secrets.token_hex(32)
-                for name in (
-                    "databasePassword",
-                    "csrfSecret",
-                    "rateLimitSecret",
-                    "searchSecret",
-                    "objectSecret",
-                )
-            },
+            **{name: secrets.token_hex(32) for name in SETTINGS_SECRET_KEYS},
         }
         with path.open("x", encoding="utf-8") as output:
-            json.dump(values, output)
+            json.dump(generated, output)
             output.flush()
             os.fsync(output.fileno())
-    values = json.loads(path.read_text(encoding="utf-8"))
-    if (
-        not isinstance(values, dict)
-        or values.get("version") != 1
-        or any(
-            not isinstance(values.get(key), str)
-            or len(values[key]) != 64
-            or any(c not in "0123456789abcdef" for c in values[key])
-            for key in (
-                "databasePassword",
-                "csrfSecret",
-                "rateLimitSecret",
-                "searchSecret",
-                "objectSecret",
-            )
-        )
-    ):
+    values: object = json.loads(path.read_text(encoding="utf-8"))
+    if not is_valid_settings(values):
         raise RuntimeError("Invalid desktop settings.json; no data has been reset")
-    return values
+    return cast(DesktopSettingsFile, values)
 
 
-def reserve_port():
+def reserve_port() -> socket.socket:
     handle = socket.socket()
-    handle.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+    if sys.platform == "win32":
+        handle.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
     handle.bind(("127.0.0.1", 0))
     return handle
 
 
-def initialize_database(bundle: Path, data: Path, values: dict, log):
+def initialize_database(
+    bundle: Path,
+    data: Path,
+    values: DesktopSettingsFile,
+    log: IO[str] | None,
+) -> None:
     cluster = data / "postgres"
     if (cluster / "PG_VERSION").exists():
         if (cluster / "PG_VERSION").read_text().strip() != "18":
@@ -138,7 +159,7 @@ def initialize_database(bundle: Path, data: Path, values: dict, log):
         password_file.unlink(missing_ok=True)
 
 
-def prepare_database(bundle: Path, values: dict, pg_port: int):
+def prepare_database(bundle: Path, values: DesktopSettingsFile, pg_port: int) -> str:
     import psycopg
     from alembic import command
     from alembic.config import Config
@@ -150,11 +171,15 @@ def prepare_database(bundle: Path, values: dict, pg_port: int):
         user="cairn",
         password=password,
         dbname="postgres",
+        require_auth="scram-sha-256",
         autocommit=True,
     ) as connection:
         if not connection.execute("SELECT 1 FROM pg_database WHERE datname = 'cairn'").fetchone():
             connection.execute("CREATE DATABASE cairn")
-    url = f"postgresql+psycopg://cairn:{password}@127.0.0.1:{pg_port}/cairn"
+    url = (
+        f"postgresql+psycopg://cairn:{password}@127.0.0.1:{pg_port}/cairn"
+        "?require_auth=scram-sha-256"
+    )
     migrations = Config()
     migrations.set_main_option("script_location", str(bundle / "migrations"))
     migrations.set_main_option("sqlalchemy.url", url)
@@ -162,51 +187,89 @@ def prepare_database(bundle: Path, values: dict, pg_port: int):
     return url
 
 
-def build_desktop_settings(values, origin, url, models, provider_key, embedding_model):
-    from cairn_api.settings import Settings
+def build_desktop_settings(
+    values: Mapping[str, object],
+    origin: str,
+    url: str,
+    models: DesktopModels,
+    provider_key: str,
+    embedding_model: str,
+) -> Settings:
+    from cairn_api.settings import AnswerModelSettings, Settings
+    from pydantic import AnyHttpUrl, SecretStr
+    from pydantic_settings import SettingsConfigDict
 
     class DesktopSettings(Settings):
+        model_config = SettingsConfigDict(
+            env_file=None,
+            extra="ignore",
+            populate_by_name=True,
+            hide_input_in_errors=True,
+        )
+
         @classmethod
         def settings_customise_sources(
-            cls, settings_cls, init_settings, env_settings, dotenv_settings, file_secret_settings
-        ):
+            cls,
+            settings_cls: type[BaseSettings],
+            init_settings: PydanticBaseSettingsSource,
+            env_settings: PydanticBaseSettingsSource,
+            dotenv_settings: PydanticBaseSettingsSource,
+            file_secret_settings: PydanticBaseSettingsSource,
+        ) -> tuple[PydanticBaseSettingsSource, ...]:
             return (init_settings,)
 
     embedding = models.embedding
+    ordered_answers = sorted(
+        models.answer_models,
+        key=lambda item: item.id != models.default_model_id,
+    )
     return DesktopSettings(
-        _env_file=None,
         database_url=url,
-        app_url=origin,
+        app_url=AnyHttpUrl(origin),
         cors_origins=[origin],
-        csrf_secret=values["csrfSecret"],
-        auth_rate_limit_secret=values["rateLimitSecret"],
-        search_audit_secret=values["searchSecret"],
+        csrf_secret=str(values["csrfSecret"]),
+        auth_rate_limit_secret=str(values["rateLimitSecret"]),
+        search_audit_secret=SecretStr(str(values["searchSecret"])),
         answer_models=[
-            item.model_dump() for item in sorted(
-                models.answer_models, key=lambda item: item.id != models.default_model_id
+            AnswerModelSettings(
+                id=item.id,
+                name=item.name,
+                model=item.model,
+                protocol=item.protocol,
+                base_url=item.base_url,
+                api_key=item.api_key,
             )
+            for item in ordered_answers
         ],
-        embedding_base_url=embedding.base_url if embedding else "http://127.0.0.1:9/v1",
+        embedding_base_url=embedding.base_url if embedding else AnyHttpUrl("http://127.0.0.1:9/v1"),
         embedding_model=embedding_model,
         embedding_provider_key=provider_key,
-        embedding_api_key=embedding.api_key if embedding else "desktop-indexing-paused",
+        embedding_api_key=embedding.api_key
+        if embedding
+        else SecretStr("desktop-indexing-paused"),
         embedding_dimensions=1024,
     )
 
 
 class PausedEmbeddingClient:
-    dimensions = 1024
+    dimensions: int = 1024
 
-    def __init__(self, provider_key, model):
-        self.provider_key, self.model = provider_key, model
+    def __init__(self, provider_key: str, model: str) -> None:
+        self.provider_key = provider_key
+        self.model = model
 
-    def embed_query(self, _query):
+    def embed_query(self, query: str) -> list[float]:
+        del query
         from cairn_api.knowledge.search_service import EmbeddingUnavailable
 
         raise EmbeddingUnavailable()
 
 
-def build_desktop_handlers(store, session_factory, settings):
+def build_desktop_handlers(
+    store: ObjectStore,
+    session_factory: SessionFactory,
+    settings: Settings,
+) -> dict[JobKind, JobHandler]:
     from cairn_api.knowledge.models import JobKind
     from cairn_worker.feishu_credentials import FeishuCredentialResolver
     from cairn_worker.feishu_sync import build_feishu_sync_handler
@@ -223,7 +286,13 @@ def build_desktop_handlers(store, session_factory, settings):
     return handlers
 
 
-def prepare_app(bundle: Path, data: Path, values: dict, origin: str, pg_port: int):
+def prepare_app(
+    bundle: Path,
+    data: Path,
+    values: DesktopSettingsFile,
+    origin: str,
+    pg_port: int,
+) -> tuple[FastAPI, WorkerRuntime, str]:
     from cairn_api.app import create_app
     from cairn_api.db.session import Database
     from cairn_worker.runner import WorkerRuntime
@@ -239,62 +308,77 @@ def prepare_app(bundle: Path, data: Path, values: dict, origin: str, pg_port: in
     url = prepare_database(bundle, values, pg_port)
     models = load_models(data)
     database = Database(url)
+    worker_database: Database | None = None
+    worker: WorkerRuntime | None = None
     try:
         with database.session_factory.begin() as session:
             profile = bind_embedding_profile(session, models.embedding)
             provider_key, embedding_model = profile.provider_key, profile.model
-    except Exception:
-        database.dispose()
-        raise
-    settings = build_desktop_settings(values, origin, url, models, provider_key, embedding_model)
-    store = LocalObjectStore(data / "objects", origin, bytes.fromhex(values["objectSecret"]))
-    app = create_app(
-        settings=settings,
-        database=database,
-        object_store=store,
-        embedding_client=None
-        if models.embedding
-        else PausedEmbeddingClient(provider_key, embedding_model),
-        desktop_workspace=load_workspace(bundle, data),
-    )
-    app.state.desktop_model_status = public_status(models)
-    app.include_router(store.router())
-    worker_database = Database(url)
-    worker = WorkerRuntime(
-        settings=settings,
-        database=worker_database,
-        object_store=store,
-        handlers=build_desktop_handlers(store, worker_database.session_factory, settings),
-        worker_id=f"desktop:{os.getpid()}",
-        indexing_enabled=models.embedding is not None,
-    )
-    web = (bundle / "web").resolve()
+        settings = build_desktop_settings(
+            values, origin, url, models, provider_key, embedding_model
+        )
+        store = LocalObjectStore(data / "objects", origin, bytes.fromhex(values["objectSecret"]))
+        app = create_app(
+            settings=settings,
+            database=database,
+            object_store=store,
+            embedding_client=None
+            if models.embedding
+            else PausedEmbeddingClient(provider_key, embedding_model),
+            desktop_workspace=load_workspace(bundle, data),
+        )
+        app.state.desktop_model_status = public_status(models)
+        app.include_router(store.router())
+        worker_database = Database(url)
+        worker = WorkerRuntime(
+            settings=settings,
+            database=worker_database,
+            object_store=store,
+            handlers=build_desktop_handlers(store, worker_database.session_factory, settings),
+            worker_id=f"desktop:{os.getpid()}",
+            indexing_enabled=models.embedding is not None,
+        )
+        web = (bundle / "web").resolve()
 
-    @app.get("/{path:path}", include_in_schema=False)
-    def frontend(path: str):
-        target = (web / path).resolve()
-        if not target.is_relative_to(web) or path.startswith(("api/", "desktop/")):
-            raise HTTPException(404)
-        if not target.is_file():
-            if Path(path).suffix:
+        @app.get("/{path:path}", include_in_schema=False)
+        def frontend(path: str) -> FileResponse:  # pyright: ignore[reportUnusedFunction]
+            target = (web / path).resolve()
+            if not target.is_relative_to(web) or path.startswith(("api/", "desktop/")):
                 raise HTTPException(404)
-            target = web / "index.html"
-        return FileResponse(target, headers={"Cache-Control": "no-store"})
+            if not target.is_file():
+                if Path(path).suffix:
+                    raise HTTPException(404)
+                target = web / "index.html"
+            return FileResponse(target, headers={"Cache-Control": "no-store"})
 
-    token = secrets.token_hex(32)
-    app.add_middleware(DesktopAccess, origin=origin, token=token)
-    return app, worker, token
+        token = secrets.token_hex(32)
+        app.add_middleware(DesktopAccess, origin=origin, token=token)
+        return app, worker, token
+    except BaseException:
+        try:
+            if worker is not None:
+                worker.close()
+            elif worker_database is not None:
+                worker_database.dispose()
+        finally:
+            database.dispose()
+        raise
 
 
 @contextmanager
-def running_database(bundle: Path, data: Path, values, log):
+def running_database(
+    bundle: Path,
+    data: Path,
+    values: DesktopSettingsFile,
+    log: IO[str] | None,
+) -> Generator[tuple[int, subprocess.Popen[bytes]]]:
     import psycopg
 
     initialize_database(bundle, data, values, log)
     cluster = data / "postgres"
     with reserve_port() as port_socket:
-        pg_port = port_socket.getsockname()[1]
-    postgres = None
+        pg_port = int(port_socket.getsockname()[1])
+    postgres: subprocess.Popen[bytes] | None = None
     try:
         postgres = subprocess.Popen(
             [
@@ -311,7 +395,7 @@ def running_database(bundle: Path, data: Path, values, log):
             stdout=log,
             stderr=log,
             stdin=subprocess.DEVNULL,
-            creationflags=0x08000000,
+            creationflags=_creation_flags(),
         )
         deadline = time.monotonic() + 45
         while True:
@@ -324,6 +408,7 @@ def running_database(bundle: Path, data: Path, values, log):
                     user="cairn",
                     password=values["databasePassword"],
                     dbname="postgres",
+                    require_auth="scram-sha-256",
                     connect_timeout=2,
                 ):
                     break
@@ -336,31 +421,51 @@ def running_database(bundle: Path, data: Path, values, log):
         yield pg_port, postgres
     finally:
         if postgres is not None and postgres.poll() is None:
-            run_command(
-                [
-                    bundle / "postgres/bin/pg_ctl.exe",
-                    "-D",
-                    cluster,
-                    "stop",
-                    "-m",
-                    "fast",
-                    "-w",
-                    "-t",
-                    "30",
-                ],
-                log,
-                timeout=35,
-            )
-            postgres.wait(timeout=5)
+            active_exception = sys.exc_info()[0] is not None
+            try:
+                run_command(
+                    [
+                        bundle / "postgres/bin/pg_ctl.exe",
+                        "-D",
+                        cluster,
+                        "stop",
+                        "-m",
+                        "fast",
+                        "-w",
+                        "-t",
+                        "20",
+                    ],
+                    log,
+                    timeout=25,
+                )
+                postgres.wait(timeout=5)
+            except Exception:
+                logger.exception("Failed to stop bundled PostgreSQL cleanly; terminating process")
+                if postgres.poll() is None:
+                    try:
+                        postgres.kill()
+                    except OSError:
+                        pass
+                    try:
+                        postgres.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        logger.error("Timed out waiting for terminated PostgreSQL process")
+                if not active_exception:
+                    raise
 
 
-def serve(bundle: Path, data: Path, log):
+def serve(bundle: Path, data: Path, log: IO[str] | None) -> None:
     values = load_settings(data)
     with running_database(bundle, data, values, log) as (pg_port, postgres):
         _serve_app(bundle, data, values, log, pg_port, postgres)
 
 
-def check_model_binding(bundle, data, models, log):
+def check_model_binding(
+    bundle: Path,
+    data: Path,
+    models: DesktopModels,
+    log: IO[str] | None,
+) -> None:
     from cairn_api.db.session import Database
 
     from cairn_desktop.embedding_binding import bind_embedding_profile
@@ -376,7 +481,12 @@ def check_model_binding(bundle, data, models, log):
             database.dispose()
 
 
-def configure_model_settings(bundle, data, payload, log):
+def configure_model_settings(
+    bundle: Path,
+    data: Path,
+    payload: object,
+    log: IO[str] | None,
+) -> dict[str, object]:
     from cairn_desktop.models import prepare_model_update, public_status, save_models
 
     candidate = prepare_model_update(data, payload)
@@ -386,18 +496,28 @@ def configure_model_settings(bundle, data, payload, log):
     return public_status(candidate)
 
 
-def _serve_app(bundle: Path, data: Path, values, log, pg_port, postgres):
+def _serve_app(
+    bundle: Path,
+    data: Path,
+    values: DesktopSettingsFile,
+    log: IO[str] | None,
+    pg_port: int,
+    postgres: subprocess.Popen[bytes],
+) -> None:
+    del log
     import uvicorn
 
     api_socket = reserve_port()
     api_socket.listen(128)
-    origin = f"http://127.0.0.1:{api_socket.getsockname()[1]}"
-    worker = None
-    api_thread = None
-    worker_thread = None
+    api_port = int(api_socket.getsockname()[1])
+    origin = f"http://127.0.0.1:{api_port}"
+    app: FastAPI | None = None
+    worker: WorkerRuntime | None = None
+    api_thread: threading.Thread | None = None
+    worker_thread: threading.Thread | None = None
     stop = threading.Event()
-    failures = []
-    server = None
+    failures: list[BaseException] = []
+    server: uvicorn.Server | None = None
     try:
         app, worker, token = prepare_app(bundle, data, values, origin, pg_port)
         server = uvicorn.Server(
@@ -406,22 +526,24 @@ def _serve_app(bundle: Path, data: Path, values, log, pg_port, postgres):
                 access_log=False,
                 log_level="warning",
                 proxy_headers=False,
-                timeout_graceful_shutdown=35,
+                timeout_graceful_shutdown=15,
             )
         )
+        running_server = server
+        running_worker = worker
 
-        def run_api():
+        def run_api() -> None:
             try:
-                server.run(sockets=[api_socket])
+                running_server.run(sockets=[api_socket])
             except (Exception, SystemExit) as error:
                 logger.exception("Desktop API stopped")
                 failures.append(error)
                 stop.set()
 
-        def run_worker():
+        def run_worker() -> None:
             try:
                 while not stop.is_set():
-                    if not worker.run_once():
+                    if not running_worker.run_once():
                         stop.wait(0.5)
             except Exception as error:
                 logger.exception("Desktop worker stopped")
@@ -442,7 +564,7 @@ def _serve_app(bundle: Path, data: Path, values, log, pg_port, postgres):
                 {
                     "origin": origin,
                     "token": token,
-                    "cookie": f"cairn_desktop_{api_socket.getsockname()[1]}",
+                    "cookie": f"cairn_desktop_{api_port}",
                     "pid": os.getpid(),
                     "postgresPid": postgres.pid,
                     "postgresPort": pg_port,
@@ -452,7 +574,7 @@ def _serve_app(bundle: Path, data: Path, values, log, pg_port, postgres):
             flush=True,
         )
 
-        def read_commands():
+        def read_commands() -> None:
             # EOF means the native shell disappeared, so never leave services running.
             sys.stdin.readline()
             stop.set()
@@ -468,25 +590,50 @@ def _serve_app(bundle: Path, data: Path, values, log, pg_port, postgres):
         if failures:
             raise RuntimeError("A desktop service failed; see runtime.log") from failures[0]
     finally:
+        active_exception = sys.exc_info()[0] is not None
         stop.set()
         if server is not None:
             server.should_exit = True
-        for thread in (worker_thread, api_thread):
-            if thread is not None:
-                thread.join(timeout=40)
-                if thread.is_alive():
-                    raise RuntimeError(
-                        "Desktop service shutdown timed out; restart will recover the database"
-                    )
-        if worker is not None:
-            worker.close()
-        api_socket.close()
+        timed_out: list[str] = []
+        try:
+            for thread, timeout in ((worker_thread, 25), (api_thread, 20)):
+                if thread is not None:
+                    thread.join(timeout=timeout)
+                    if thread.is_alive():
+                        timed_out.append(thread.name)
+        finally:
+            try:
+                if worker is not None:
+                    worker.close()
+            finally:
+                try:
+                    if app is not None and (
+                        api_thread is None
+                        or api_thread.is_alive()
+                        or not (server and server.started)
+                    ):
+                        app_db: Any = getattr(getattr(app, "state", None), "database", None)
+                        if app_db is not None:
+                            app_db.dispose()
+                finally:
+                    api_socket.close()
+        if timed_out:
+            if active_exception:
+                logger.error(
+                    "Desktop service shutdown timed out (%s) while handling another error",
+                    ", ".join(timed_out),
+                )
+            else:
+                raise RuntimeError(
+                    "Desktop service shutdown timed out; restart will recover the database"
+                )
 
 
-def main():
+def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument(
-        "command", choices=["serve", "backup", "restore", "model-status", "model-configure", "model-test"]
+        "command",
+        choices=["serve", "backup", "restore", "model-status", "model-configure", "model-test"],
     )
     parser.add_argument("--bundle", type=Path, required=True)
     parser.add_argument("--data", type=Path, required=True)
@@ -498,54 +645,58 @@ def main():
 
     job = contain_process_tree()
     assert job
-    if args.command == "restore":
-        if args.archive is None:
+    command_name = cast(str, args.command)
+    bundle_path = cast(Path, args.bundle)
+    data_path = cast(Path, args.data)
+    archive_path = cast(Path | None, args.archive)
+    if command_name == "restore":
+        if archive_path is None:
             parser.error("restore requires --archive")
-        restore_data(args.archive, args.data)
-        protect_directory(args.data)
-        print("Restored to " + str(args.data))
-        return
-    validate_data_directory(args.data)
-    protect_directory(args.data)
+        restore_data(archive_path, data_path)
+        protect_directory(data_path)
+        print("Restored to " + str(data_path))
+        return 0
+    validate_data_directory(data_path)
+    protect_directory(data_path)
     from cairn_desktop.models import ModelSettingsError
 
-    with DataLock(args.data):
-        (args.data / "logs").mkdir(exist_ok=True)
-        with (args.data / "logs/runtime.log").open("a", encoding="utf-8", buffering=1) as log:
+    with DataLock(data_path):
+        (data_path / "logs").mkdir(exist_ok=True)
+        with (data_path / "logs/runtime.log").open("a", encoding="utf-8", buffering=1) as log:
             logging.basicConfig(stream=log, level=logging.INFO)
             try:
-                if args.command == "model-status":
+                if command_name == "model-status":
                     from cairn_desktop.models import model_status
 
-                    load_settings(args.data)
-                    print(json.dumps(model_status(args.data)), flush=True)
-                elif args.command in {"model-configure", "model-test"}:
-                    load_settings(args.data)
+                    load_settings(data_path)
+                    print(json.dumps(model_status(data_path)), flush=True)
+                elif command_name in {"model-configure", "model-test"}:
+                    load_settings(data_path)
                     from cairn_desktop.models import MAX_MODEL_FILE_BYTES
 
                     raw = sys.stdin.buffer.read(MAX_MODEL_FILE_BYTES + 1)
                     if len(raw) > MAX_MODEL_FILE_BYTES:
                         raise ModelSettingsError("模型配置输入过大。")
                     try:
-                        payload = json.loads(raw)
+                        payload: object = json.loads(raw)
                     except (ValueError, UnicodeError):
                         raise ModelSettingsError("模型配置不是有效JSON。") from None
-                    if args.command == "model-test":
+                    if command_name == "model-test":
                         from cairn_desktop.model_probe import probe_model_settings
 
-                        result = probe_model_settings(args.data, payload)
+                        result = probe_model_settings(data_path, payload)
                     else:
-                        result = configure_model_settings(args.bundle, args.data, payload, log)
+                        result = configure_model_settings(bundle_path, data_path, payload, log)
                     print(json.dumps(result), flush=True)
-                elif args.command == "backup":
-                    if args.archive is None:
+                elif command_name == "backup":
+                    if archive_path is None:
                         parser.error("backup requires --archive")
                     control = subprocess.check_output(
                         [
-                            str(args.bundle / "postgres/bin/pg_controldata.exe"),
-                            str(args.data / "postgres"),
+                            str(bundle_path / "postgres/bin/pg_controldata.exe"),
+                            str(data_path / "postgres"),
                         ],
-                        creationflags=0x08000000,
+                        creationflags=_creation_flags(),
                         env={**os.environ, "LC_MESSAGES": "C", "LANG": "C"},
                         text=True,
                     )
@@ -557,14 +708,14 @@ def main():
                         raise RuntimeError(
                             "Database must shut down cleanly before backup; start and close Cairn first"
                         )
-                    backup_data(args.data, args.archive)
-                    print("Backup saved to " + str(args.archive))
+                    backup_data(data_path, archive_path)
+                    print("Backup saved to " + str(archive_path))
                 else:
-                    serve(args.bundle, args.data, log)
+                    serve(bundle_path, data_path, log)
             except ModelSettingsError as error:
                 logger.exception("Desktop model settings failed")
                 print(
-                    f"{error}\n详细日志：{args.data / 'logs/runtime.log'}",
+                    f"{error}\n详细日志：{data_path / 'logs/runtime.log'}",
                     file=sys.stderr,
                     flush=True,
                 )
@@ -572,6 +723,7 @@ def main():
             except Exception:
                 logger.exception("Desktop runtime failed")
                 raise
+    return 0
 
 
 if __name__ == "__main__":

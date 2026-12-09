@@ -3,6 +3,7 @@ import { act, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { MemoryRouter, Route, Routes, useNavigate } from "react-router-dom";
 import { afterEach, expect, test, vi } from "vitest";
 import { AgentDialoguePage } from "../../src/pages/AgentDialoguePage.tsx";
+import { structureKeys, taskKeys } from "../../src/queries/projects.ts";
 
 const pid = "00000000-0000-4000-8000-000000004001", other = "00000000-0000-4000-8000-000000004002";
 const aid = "00000000-0000-4000-8000-000000005001", second = "00000000-0000-4000-8000-000000005002";
@@ -127,4 +128,45 @@ test("a late proposal never appears in another Agent dialogue", async () => {
   await act(async () => finish(reply(preview(pid, "创建任务"))));
   expect(screen.queryByRole("region", {name: "确认智能体操作"})).toBeNull();
   expect(screen.queryByText("创建任务")).toBeNull(); app.client.clear();
+});
+
+test("applying a task operation invalidates target project task and structure queries", async () => {
+  const app = mount(async request => {
+    if (request.url.endsWith("/agent-dialogue/preview")) {
+      const body = await request.json();
+      return reply(preview(body.targetProjectId, body.intent, false));
+    }
+    if (request.url.endsWith("/agent-dialogue/operations") && request.method === "POST") {
+      const body = await request.json();
+      const operation = body.preview.preview;
+      return reply({
+        operationId: body.operationId,
+        projectId: pid,
+        intent: operation.intent,
+        action: operation.suggestion.action,
+        explanation: operation.suggestion.explanation,
+        generatedAt: now,
+        appliedAt: now,
+        result: { id: "00000000-0000-4000-8000-000000009999", title: "发布验收" },
+      }, 201);
+    }
+  });
+  const listKey = taskKeys.list(org, pid);
+  const detailKey = taskKeys.detail(org, pid, "t1");
+  const depKey = taskKeys.dependencies(org, pid, "t1");
+  const structKey = [...structureKeys.scope(org, pid), "stages"] as const;
+  app.client.setQueryData(listKey, { pages: [], pageParams: [] });
+  app.client.setQueryData(detailKey, { id: "t1" });
+  app.client.setQueryData(depKey, { pages: [], pageParams: [] });
+  app.client.setQueryData(structKey, { pages: [], pageParams: [] });
+
+  await send("创建发布验收任务");
+  fireEvent.click(screen.getByRole("button", { name: "确认执行此操作" }));
+  await screen.findByText("操作已执行并保存记录。");
+
+  expect(app.client.getQueryState(listKey)?.isInvalidated).toBe(true);
+  expect(app.client.getQueryState(detailKey)?.isInvalidated).toBe(true);
+  expect(app.client.getQueryState(depKey)?.isInvalidated).toBe(true);
+  expect(app.client.getQueryState(structKey)?.isInvalidated).toBe(true);
+  app.client.clear();
 });

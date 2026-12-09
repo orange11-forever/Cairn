@@ -2,10 +2,10 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { useState } from 'react';
-import { MemoryRouter } from 'react-router-dom';
+import { MemoryRouter, useLocation } from 'react-router-dom';
 import { afterEach, expect, test, vi } from 'vitest';
 import { CodingDeliveryPanel } from '../../src/components/code/CodingDeliveryPanel.tsx';
-import { SessionProvider } from '../../src/session/SessionContext.tsx';
+import { SessionProvider, useSession } from '../../src/session/SessionContext.tsx';
 import type { CodingRun, RemoteTarget } from '../../src/api/workspace.ts';
 
 const identity = { user: { id: '00000000-0000-4000-8000-000000001001', email: 'author@example.com', displayName: '作者' }, organization: { id: '00000000-0000-4000-8000-000000002001', name: 'Cairn', slug: 'cairn' }, membership: { id: '00000000-0000-4000-8000-000000003001', role: 'owner' as const }, csrfToken: 'csrf' };
@@ -74,4 +74,44 @@ test('uncertain PR offers reconciliation and never retries creation', async () =
   expect(fixture.requests).toHaveLength(1);
   expect(fixture.requests[0]?.path).toMatch(/\/reconcile$/);
   fixture.client.clear();
+});
+
+test('delivery panel blocks unsafe prUrl and forwards 401 session_invalid to expire the session', async () => {
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+    const request = input as Request;
+    const path = new URL(request.url).pathname;
+    if (path.endsWith('/repository')) return json({ binding: null, gitAvailable: true, repositoryStatus: 'local', message: null });
+    if (request.method === 'GET') return json({ snapshotId: 'd'.repeat(64), files: ['main.py'], excludedPaths: [], suggestedMessage: 'msg', suggestedTitle: 't', suggestedBody: 'b', delivery: { phase: 'uncommitted' } });
+    return json({ code: 'session_invalid', message: '会话已过期', traceId: 't-401' }, 401);
+  }));
+  const unsafeRun: CodingRun = {
+    ...baseRun,
+    delivery: { phase: 'uncommitted', prNumber: 1, prUrl: 'javascript:alert(1)' },
+  };
+  function Probe() {
+    const { status, session } = useSession();
+    const location = useLocation();
+    return (
+      <>
+        {session && <CodingDeliveryPanel run={unsafeRun} onUpdated={() => {}} />}
+        <output data-testid="delivery-session">{status}:{location.pathname}</output>
+      </>
+    );
+  }
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  render(
+    <MemoryRouter initialEntries={['/projects/1/code']}>
+      <QueryClientProvider client={client}>
+        <SessionProvider restoredIdentity={identity} sessionApi={{ restore: async () => identity, logout: async () => undefined }}>
+          <Probe />
+        </SessionProvider>
+      </QueryClientProvider>
+    </MemoryRouter>,
+  );
+  await userEvent.click(screen.getByText('提交与 PR'));
+  expect(document.querySelector('a[href^="javascript:"]')).toBeNull();
+  const commit = await screen.findByRole('button', { name: '创建本地提交' });
+  await userEvent.click(commit);
+  await waitFor(() => expect(screen.getByTestId('delivery-session')).toHaveTextContent('anonymous:/login'));
+  client.clear();
 });

@@ -7,6 +7,8 @@ import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 
+import { load } from "js-yaml";
+
 import {
   dockerEnvironment,
   resolveDockerCommand,
@@ -35,6 +37,7 @@ async function readComposeConfig() {
     CAIRN_BUILD_CA_CERT_BASE64: "Y2VydA==",
     CAIRN_BUILD_HTTP_PROXY: "http://proxy.example:8080",
     CAIRN_BUILD_HTTPS_PROXY: "http://proxy.example:8443",
+    CAIRN_POSTGRES_PORT: "15432",
     CAIRN_MINIO_PORT: "19000",
     CAIRN_MINIO_CONSOLE_PORT: "19001",
     NO_PROXY: "localhost,127.0.0.1",
@@ -81,6 +84,7 @@ test("Python tooling resolves both API and worker package trees", async () => {
   const root = await readToml("pyproject.toml");
 
   assert.deepEqual(root.tool.uv.workspace.members, ["apps/api", "apps/worker"]);
+  assert.deepEqual(root.tool.pytest.ini_options.pythonpath, ["apps/desktop/src"]);
   assert.deepEqual(root.tool.pytest.ini_options.testpaths, [
     "apps/api/tests",
     "apps/worker/tests",
@@ -93,12 +97,27 @@ test("Python tooling resolves both API and worker package trees", async () => {
   ]);
 });
 
+test("Core Compose binds published database and object-store ports to loopback", async () => {
+  const compose = load(await readFile(join(REPOSITORY_ROOT, "deploy/compose/core.yml"), "utf8"));
+  assert.deepEqual(compose.services.postgres.ports, [
+    "127.0.0.1:${CAIRN_POSTGRES_PORT:-5432}:5432",
+  ]);
+  assert.deepEqual(compose.services.minio.ports, [
+    "127.0.0.1:${CAIRN_MINIO_PORT:-9000}:9000",
+    "127.0.0.1:${CAIRN_MINIO_CONSOLE_PORT:-9001}:9001",
+  ]);
+});
+
 test("Core Compose resolves pgvector and healthy persistent MinIO", async () => {
   const compose = await readComposeConfig();
   const postgres = compose.services.postgres;
   const minio = compose.services.minio;
 
   assert.equal(postgres.image, "pgvector/pgvector:0.8.2-pg16-trixie");
+  assert.deepEqual(
+    postgres.ports.map(({ host_ip, published, target }) => ({ host_ip, published, target })),
+    [{ host_ip: "127.0.0.1", published: "15432", target: 5432 }],
+  );
   assert.ok(postgres.healthcheck.test.includes("CMD-SHELL"));
   assert.deepEqual(
     postgres.volumes.map(({ source, target }) => ({ source, target })),
@@ -119,10 +138,10 @@ test("Core Compose resolves pgvector and healthy persistent MinIO", async () => 
   assert.equal(minio.build.args.CAIRN_BUILD_CA_CERT_BASE64, "Y2VydA==");
   assert.deepEqual(minio.command, ["server", "/data", "--console-address", ":9001"]);
   assert.deepEqual(
-    minio.ports.map(({ published, target }) => ({ published, target })),
+    minio.ports.map(({ host_ip, published, target }) => ({ host_ip, published, target })),
     [
-      { published: "19000", target: 9000 },
-      { published: "19001", target: 9001 },
+      { host_ip: "127.0.0.1", published: "19000", target: 9000 },
+      { host_ip: "127.0.0.1", published: "19001", target: 9001 },
     ],
   );
   assert.deepEqual(

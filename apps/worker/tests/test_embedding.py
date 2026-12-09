@@ -1,6 +1,6 @@
 import json
 from datetime import timedelta
-from http.client import HTTPMessage
+from http.client import BadStatusLine, HTTPMessage, IncompleteRead, RemoteDisconnected
 from io import BytesIO
 from typing import cast
 from urllib.error import HTTPError, URLError
@@ -194,6 +194,9 @@ def test_bounded_loader_rejects_invalid_json_and_nonbyte_reads(payload: object) 
         URLError("provider-secret-token"),
         TimeoutError("provider-secret-token"),
         OSError("provider-secret-token"),
+        RemoteDisconnected("provider-secret-token"),
+        BadStatusLine("provider-secret-token"),
+        IncompleteRead(b"provider-secret-token"),
     ],
 )
 def test_embed_translates_transport_failures_without_secrets(error: Exception) -> None:
@@ -209,15 +212,32 @@ def test_embed_translates_transport_failures_without_secrets(error: Exception) -
     assert "private source text" not in rendered
 
 
+def test_bounded_loader_translates_http_exception_as_embedding_unavailable() -> None:
+    """Break caught: incomplete HTTP reads must classify as embedding_unavailable, not parser_failed."""
+
+    class TruncatedResponse:
+        def read(self, size: int) -> bytes:
+            assert size == MAX_EMBEDDING_RESPONSE_BYTES + 1
+            raise IncompleteRead(b"private-partial-body")
+
+    with pytest.raises(WorkerFailure) as raised:
+        load_embedding_response(TruncatedResponse())
+
+    assert (raised.value.code, raised.value.retryable) == ("embedding_unavailable", True)
+    assert "private-partial-body" not in repr(raised.value)
+
+
 @pytest.mark.parametrize(
     ("header", "expected"),
     [
         pytest.param("17", timedelta(seconds=17), id="seconds"),
         pytest.param("0", timedelta(0), id="zero"),
+        pytest.param("3600", timedelta(seconds=3600), id="at-cap"),
+        pytest.param("3601", timedelta(seconds=3600), id="just-over-cap"),
         pytest.param("-1", None, id="negative"),
         pytest.param("tomorrow", None, id="date-token"),
-        pytest.param("9" * 100, timedelta.max, id="over-timedelta-100-digits"),
-        pytest.param("9" * 5000, timedelta.max, id="over-python-int-limit"),
+        pytest.param("9" * 100, timedelta(seconds=3600), id="over-cap-100-digits"),
+        pytest.param("9" * 5000, timedelta(seconds=3600), id="over-python-int-limit"),
         pytest.param(
             "0" * 5000 + "17",
             timedelta(seconds=17),
@@ -228,7 +248,7 @@ def test_embed_translates_transport_failures_without_secrets(error: Exception) -
 def test_embed_honors_only_nonnegative_delta_retry_after(
     header: str, expected: timedelta | None
 ) -> None:
-    """Break caught: retry scheduling must preserve a valid Provider delta without trusting dates."""
+    """Break caught: retry scheduling must bound Provider Retry-After without trusting dates."""
     headers = HTTPMessage()
     headers["Retry-After"] = header
     error = HTTPError(
@@ -248,8 +268,47 @@ def test_embed_honors_only_nonnegative_delta_retry_after(
         True,
         expected,
     )
+    assert error.closed
     assert "provider-secret-token" not in repr(raised.value)
     assert "private source text" not in repr(raised.value)
+
+
+@pytest.mark.parametrize(
+    ("status", "expected_retryable"),
+    [
+        (400, False),
+        (401, False),
+        (403, False),
+        (404, False),
+        (408, True),
+        (429, True),
+        (500, True),
+        (503, True),
+    ],
+)
+def test_embed_classifies_http_status_retryability_and_closes_error_stream(
+    status: int,
+    expected_retryable: bool,
+) -> None:
+    """Break caught: permanent 4xx must not burn retries and HTTPError streams must always close."""
+    headers = HTTPMessage()
+    headers["Retry-After"] = "30"
+    error = HTTPError(
+        "https://embedding.example/v1/embeddings",
+        status,
+        "provider-secret-token",
+        headers,
+        BytesIO(b'{"private":"provider body"}'),
+    )
+    client, _opener, _handlers = _client(error)
+
+    with pytest.raises(WorkerFailure) as raised:
+        client.embed(["private source text"])
+
+    assert raised.value.code == "embedding_unavailable"
+    assert raised.value.retryable is expected_retryable
+    assert raised.value.retry_after == (timedelta(seconds=30) if expected_retryable else None)
+    assert error.closed
 
 
 def test_redirect_handler_refuses_redirects() -> None:

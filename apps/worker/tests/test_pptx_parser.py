@@ -274,3 +274,50 @@ def test_pptx_parser_normalizes_whitespace_around_hidden_and_show_flags() -> Non
         ),
     )
     assert [block.text for block in PptxParser().parse(BytesIO(hidden))] == ["Second"]
+
+
+def test_pptx_parser_detects_hidden_nested_groups_without_false_positives() -> None:
+    """Break caught: direct cNvPr lookup must isolate group vs child hidden flags."""
+    presentation = Presentation()
+    slide = presentation.slides.add_slide(presentation.slide_layouts[6])
+    outer = slide.shapes.add_group_shape()
+    outer_visible = outer.shapes.add_textbox(Inches(1), Inches(1), Inches(2), Inches(1))
+    outer_visible.text_frame.text = "Outer visible"
+    outer_hidden = outer.shapes.add_textbox(Inches(1), Inches(2), Inches(2), Inches(1))
+    outer_hidden.text_frame.text = "Outer hidden child"
+    inner = outer.shapes.add_group_shape()
+    inner_text = inner.shapes.add_textbox(Inches(2), Inches(3), Inches(2), Inches(1))
+    inner_text.text_frame.text = "Inner group text"
+    output = BytesIO()
+    presentation.save(output)
+    package = output.getvalue()
+
+    # Hide only the inner group and one direct child textbox; outer group stays visible.
+    def hide_inner_and_child(xml: bytes) -> bytes:
+        assert b'name="TextBox 3"' in xml
+        assert b'name="Group 4"' in xml
+        xml = xml.replace(
+            b'name="TextBox 3"', b'hidden="1" name="TextBox 3"', 1
+        )
+        xml = xml.replace(
+            b'name="Group 4"', b'hidden="true" name="Group 4"', 1
+        )
+        return xml
+
+    nested_hidden = _replace_member(package, "ppt/slides/slide1.xml", hide_inner_and_child)
+    blocks = PptxParser().parse(BytesIO(nested_hidden))
+    assert [block.text for block in blocks] == ["Outer visible"]
+
+    # Hide the outer group; all nested children must be excluded even if visible.
+    def hide_outer(xml: bytes) -> bytes:
+        assert b'name="Group 1"' in xml
+        return xml.replace(b'name="Group 1"', b'hidden="1" name="Group 1"', 1)
+
+    outer_group_hidden = _replace_member(
+        package,
+        "ppt/slides/slide1.xml",
+        hide_outer,
+    )
+    with pytest.raises(WorkerFailure) as caught:
+        PptxParser().parse(BytesIO(outer_group_hidden))
+    assert caught.value.code == "no_extractable_text"

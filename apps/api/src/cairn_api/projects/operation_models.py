@@ -22,6 +22,17 @@ class ProjectOperation(Base):
             "created_at",
             "id",
         ),
+        Index(
+            "ix_project_operations_org_owner_id",
+            "org_id",
+            "owner_id",
+            "id",
+        ),
+        Index(
+            "ix_project_operations_details_gin",
+            "details",
+            postgresql_using="gin",
+        ),
     )
 
     org_id: Mapped[UUID] = mapped_column(primary_key=True)

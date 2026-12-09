@@ -1,11 +1,17 @@
+import mimetypes
 import struct
 from collections.abc import Sequence
 from io import BytesIO
+from tempfile import SpooledTemporaryFile as RealSpooledTemporaryFile
 from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile, ZipInfo
 
+import cairn_worker.archive as archive_module
 import pytest
-from cairn_worker.archive import inspect_archive
+from cairn_api.knowledge.media import SupportedMediaType
+from cairn_worker.archive import ARCHIVE_MAX_RAW_ENTRIES, inspect_archive
 from cairn_worker.errors import WorkerFailure
+
+from apps.worker.tests.fixture_factory import docx_fixture, pptx_fixture, xlsx_fixture
 
 
 def _archive(
@@ -298,3 +304,198 @@ def test_rejects_paths_and_titles_above_persistence_limits_before_extraction(
 
     assert (raised.value.code, raised.value.retryable) == ("archive_path_unsafe", False)
     assert len(raised.value.safe_detail) <= 256
+
+
+def test_accepts_multibyte_cjk_and_gb18030_files_split_at_prefix_boundary() -> None:
+    """Break caught: slicing an 8 KiB prefix mid-codepoint must not reject valid text files."""
+    # 3-byte UTF-8 Chinese characters split across 8192 bytes (8192 % 3 == 2).
+    zh_markdown = ("# 标题\n" + "中" * 3000).encode("utf-8")
+    zh_text = ("汉" * 3000).encode("utf-8")
+    # 4-byte UTF-8 emoji split across 8192 bytes (1 + 4*2048 -> split at byte 8192).
+    emoji_text = ("a" + "😀" * 2500).encode("utf-8")
+    # 2-byte GB18030 CSV split across 8192 bytes (1 + 2*4095 + 1 lead byte).
+    gb18030_csv = ("a," + "中" * 4500).encode("gb18030")
+    assert len(zh_markdown) > 8192 and len(zh_text) > 8192
+    assert len(emoji_text) > 8192 and len(gb18030_csv) > 8192
+
+    payload = _archive(
+        [
+            ("docs/zh.md", zh_markdown),
+            ("docs/zh.txt", zh_text),
+            ("docs/emoji.txt", emoji_text),
+            ("docs/data.csv", gb18030_csv),
+        ]
+    )
+    plans = inspect_archive(BytesIO(payload))
+
+    assert [(plan.normalized_path, plan.media.media_type if plan.media else None) for plan in plans] == [
+        ("docs/zh.md", SupportedMediaType.MARKDOWN.value),
+        ("docs/zh.txt", SupportedMediaType.TEXT.value),
+        ("docs/emoji.txt", SupportedMediaType.TEXT.value),
+        ("docs/data.csv", SupportedMediaType.CSV.value),
+    ]
+
+
+def test_rejects_short_file_with_genuinely_truncated_utf8_at_eof() -> None:
+    """Break caught: prefix trimming must only apply when the file exceeds the prefix window."""
+    broken_short = ("中文" * 10).encode("utf-8")[:-1]
+    assert len(broken_short) < 8192
+
+    with pytest.raises(WorkerFailure) as raised:
+        inspect_archive(BytesIO(_archive([("broken.md", broken_short)])))
+
+    assert raised.value.code == "upload_media_type_mismatch"
+
+
+def test_detects_supported_extensions_deterministically_without_os_mime_database(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Break caught: minimal images without /etc/mime.types must still classify Office/Markdown."""
+
+    def forbidden_guess(*_args: object, **_kwargs: object) -> tuple[str | None, str | None]:
+        raise AssertionError("archive classification must not depend on OS mimetypes database")
+
+    monkeypatch.setattr(mimetypes, "guess_type", forbidden_guess)
+
+    payload = _archive(
+        [
+            ("a.md", b"# Title\n"),
+            ("b.markdown", b"# Alt\n"),
+            ("c.txt", b"plain"),
+            ("d.csv", b"col1,col2\n1,2\n"),
+            ("e.html", b"<p>hi</p>"),
+            ("f.htm", b"<p>hi</p>"),
+            ("g.pdf", b"%PDF-1.7\nbody"),
+            ("h.docx", docx_fixture()),
+            ("i.pptx", pptx_fixture()),
+            ("j.xlsx", xlsx_fixture()),
+            ("k.unknown", b"binary"),
+        ]
+    )
+    plans = inspect_archive(BytesIO(payload))
+
+    assert [
+        (plan.normalized_path, plan.media.media_type if plan.media else None, plan.error_code)
+        for plan in plans
+    ] == [
+        ("a.md", SupportedMediaType.MARKDOWN.value, None),
+        ("b.markdown", SupportedMediaType.MARKDOWN.value, None),
+        ("c.txt", SupportedMediaType.TEXT.value, None),
+        ("d.csv", SupportedMediaType.CSV.value, None),
+        ("e.html", SupportedMediaType.HTML.value, None),
+        ("f.htm", SupportedMediaType.HTML.value, None),
+        ("g.pdf", SupportedMediaType.PDF.value, None),
+        ("h.docx", SupportedMediaType.DOCX.value, None),
+        ("i.pptx", SupportedMediaType.PPTX.value, None),
+        ("j.xlsx", SupportedMediaType.XLSX.value, None),
+        ("k.unknown", None, "unsupported_media_type"),
+    ]
+
+
+def test_skips_zero_byte_entries_without_failing_valid_archive() -> None:
+    """Break caught: 0-byte files must neither fail the archive nor emit size_bytes=0 items."""
+    payload = _archive(
+        [
+            ("docs/guide.md", b"# Guide\n"),
+            ("README.md", b""),
+            (".gitkeep", b""),
+            ("docs/empty.bin", b""),
+        ]
+    )
+
+    plans = inspect_archive(BytesIO(payload))
+
+    assert [(plan.normalized_path, plan.media.media_type if plan.media else None) for plan in plans] == [
+        ("docs/guide.md", SupportedMediaType.MARKDOWN.value),
+    ]
+    assert inspect_archive(BytesIO(_archive([("README.md", b""), (".gitkeep", b"")]))) == []
+
+
+def test_zero_byte_entries_still_enforce_security_and_integrity_checks() -> None:
+    """Break caught: skipping 0-byte items must not bypass nested/limit/duplicate/CRC checks."""
+    with pytest.raises(WorkerFailure) as nested:
+        inspect_archive(BytesIO(_archive([("nested.zip", b"")])))
+    assert nested.value.code == "archive_nested"
+
+    with pytest.raises(WorkerFailure) as duplicate:
+        inspect_archive(BytesIO(_archive([("README.md", b""), ("readme.md", b"text")])))
+    assert duplicate.value.code == "archive_duplicate_path"
+
+    with pytest.raises(WorkerFailure) as limit:
+        inspect_archive(BytesIO(_archive([(f"empty-{index}.txt", b"") for index in range(201)])))
+    assert limit.value.code == "archive_limit_exceeded"
+
+    lying = _patch_declared_size(_archive([("lying.txt", b"non-empty")]), 0)
+    with pytest.raises(WorkerFailure) as malformed:
+        inspect_archive(BytesIO(lying))
+    assert malformed.value.code == "parser_failed"
+    assert malformed.value.retryable is False
+
+
+def test_rejects_excessive_raw_directory_entries_above_cap() -> None:
+    """Break caught: directory-entry floods must not bypass total archive entry bounds."""
+    entries = [(f"dirs/{index}/", b"") for index in range(ARCHIVE_MAX_RAW_ENTRIES + 1)]
+
+    with pytest.raises(WorkerFailure) as raised:
+        inspect_archive(BytesIO(_archive(entries)))
+
+    assert raised.value.code == "archive_limit_exceeded"
+    assert raised.value.retryable is False
+
+
+@pytest.mark.parametrize(
+    ("create_system", "external_attr"),
+    [
+        pytest.param(19, 0o120777 << 16, id="macos-symlink"),
+        pytest.param(0, 0o120777 << 16, id="unix-mode-non-unix-system"),
+        pytest.param(0, 0x0400, id="windows-reparse-point"),
+        pytest.param(10, 0x0410, id="windows-ntfs-directory-junction"),
+    ],
+)
+def test_rejects_hardened_symlink_and_reparse_point_entries(
+    create_system: int,
+    external_attr: int,
+) -> None:
+    """Break caught: macOS symlinks, cross-system symlink modes, and NTFS reparse points must fail."""
+    link = ZipInfo("link.txt")
+    link.create_system = create_system
+    link.external_attr = external_attr
+
+    with pytest.raises(WorkerFailure) as raised:
+        inspect_archive(BytesIO(_archive([(link, b"target.txt")])))
+
+    assert raised.value.code == "archive_path_unsafe"
+
+
+def test_unsupported_entries_verify_without_allocating_entry_spools(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Break caught: skipped unsupported entries must stream-verify without spooling bytes."""
+    spool_count = 0
+
+    def counting_spool(*args: object, **kwargs: object) -> object:
+        nonlocal spool_count
+        spool_count += 1
+        return RealSpooledTemporaryFile(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(archive_module, "SpooledTemporaryFile", counting_spool)
+
+    payload = _archive(
+        [
+            ("tools/app.exe", b"MZ" + b"\x01" * 16_384),
+            ("blobs/raw.bin", b"binary payload"),
+        ]
+    )
+    plans = inspect_archive(BytesIO(payload))
+
+    assert [(plan.normalized_path, plan.media, plan.error_code) for plan in plans] == [
+        ("tools/app.exe", None, "unsupported_media_type"),
+        ("blobs/raw.bin", None, "unsupported_media_type"),
+    ]
+    # Only the outer archive copy allocates a spool; unsupported entries retain zero bytes.
+    assert spool_count == 1
+
+    corrupt = _patch_crc(_archive([("blobs/raw.bin", b"binary payload")]), 0)
+    with pytest.raises(WorkerFailure) as raised:
+        inspect_archive(BytesIO(corrupt))
+    assert (raised.value.code, raised.value.retryable) == ("parser_failed", False)

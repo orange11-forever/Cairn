@@ -133,6 +133,7 @@ class AgentDialogueService(ProjectCreationService):
             assistant = self._source()
             self._expected_assistant = assistant
             super()._guard(payload.target_project_id)
+            self._reserve_rate_limit()
             snapshot = self._snapshot(payload.target_project_id)
             members, cursor = task_repository.list_assignees(
                 self._session, org_id=self._identity.organization.id, project_id=payload.target_project_id,

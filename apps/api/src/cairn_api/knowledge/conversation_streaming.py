@@ -3,7 +3,7 @@
 import asyncio
 from collections.abc import AsyncIterable, Callable, Mapping
 from queue import Empty, Queue
-from threading import BoundedSemaphore, Event, Thread
+from threading import BoundedSemaphore, Event, Lock, Thread
 
 from fastapi import Request
 from starlette.responses import StreamingResponse
@@ -21,6 +21,31 @@ from cairn_api.knowledge.conversation_service import KnowledgeConversationServic
 
 # Bound the same long-lived network work that the synchronous API threadpool bounds.
 STREAM_WORKERS = BoundedSemaphore(16)
+MAX_USER_STREAMS = 3
+_USER_STREAMS_LOCK = Lock()
+_USER_STREAMS: dict[object, int] = {}
+
+
+def _acquire_user_slot(user_id: object | None) -> bool:
+    if user_id is None:
+        return True
+    with _USER_STREAMS_LOCK:
+        active = _USER_STREAMS.get(user_id, 0)
+        if active >= MAX_USER_STREAMS:
+            return False
+        _USER_STREAMS[user_id] = active + 1
+        return True
+
+
+def _release_user_slot(user_id: object | None) -> None:
+    if user_id is None:
+        return
+    with _USER_STREAMS_LOCK:
+        active = _USER_STREAMS.get(user_id, 0)
+        if active <= 1:
+            _USER_STREAMS.pop(user_id, None)
+        else:
+            _USER_STREAMS[user_id] = active - 1
 
 
 class CancellableConversationResponse(StreamingResponse):
@@ -60,8 +85,17 @@ async def conversation_stream(
     conversation_id: object,
     turn_id: object,
     trace_id: str,
+    user_id: object | None = None,
 ) -> StreamingResponse:
+    if not _acquire_user_slot(user_id):
+        raise ApiProblem(
+            status_code=429,
+            code="search_rate_limited",
+            message="并发回答请求过多，请稍后再试",
+            headers={"Retry-After": "1"},
+        )
     if not STREAM_WORKERS.acquire(blocking=False):
+        _release_user_slot(user_id)
         raise ApiProblem(
             status_code=503,
             code="answer_unavailable",
@@ -148,12 +182,18 @@ async def conversation_stream(
                 if service is not None:
                     service.close()
             finally:
-                STREAM_WORKERS.release()
+                try:
+                    STREAM_WORKERS.release()
+                finally:
+                    _release_user_slot(user_id)
 
     try:
         Thread(target=worker, name="conversation-stream", daemon=True).start()
     except BaseException:
-        STREAM_WORKERS.release()
+        try:
+            STREAM_WORKERS.release()
+        finally:
+            _release_user_slot(user_id)
         raise
 
     async def next_item() -> StreamItem:

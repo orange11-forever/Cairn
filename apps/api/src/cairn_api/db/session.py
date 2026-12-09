@@ -9,7 +9,12 @@ from sqlalchemy.orm import Session, sessionmaker
 
 class Database:
     def __init__(self, database_url: str) -> None:
-        self.engine: Engine = create_engine(database_url, pool_pre_ping=True)
+        self.engine: Engine = create_engine(
+            database_url,
+            pool_pre_ping=True,
+            pool_size=20,
+            max_overflow=20,
+        )
         self.session_factory = sessionmaker(
             bind=self.engine,
             class_=Session,

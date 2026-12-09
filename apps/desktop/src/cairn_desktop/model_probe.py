@@ -3,6 +3,8 @@
 import json
 import math
 import time
+from pathlib import Path
+from typing import cast
 
 import httpx
 from cairn_api.knowledge.answer_protocols import (
@@ -18,7 +20,7 @@ from cairn_desktop.models import (
     prepare_model_update,
 )
 
-PROBE_SCHEMA = {
+PROBE_SCHEMA: dict[str, object] = {
     "type": "object",
     "additionalProperties": False,
     "required": ["ok"],
@@ -26,7 +28,9 @@ PROBE_SCHEMA = {
 }
 
 
-def probe_connection(connection: ModelConnection, *, client: httpx.Client | None = None) -> dict:
+def probe_connection(
+    connection: ModelConnection, *, client: httpx.Client | None = None
+) -> dict[str, object]:
     owned = client is None
     client = client or httpx.Client(timeout=20.0, follow_redirects=False, trust_env=False)
     connected = False
@@ -34,7 +38,11 @@ def probe_connection(connection: ModelConnection, *, client: httpx.Client | None
         if isinstance(connection, EmbeddingConnection):
             endpoint = str(connection.base_url).rstrip("/") + "/embeddings"
             headers = {"Authorization": "Bearer " + connection.api_key.get_secret_value()}
-            body = {"model": connection.model, "input": ["Cairn 连通性测试"], "dimensions": 1024}
+            body: dict[str, object] = {
+                "model": connection.model,
+                "input": ["Cairn 连通性测试"],
+                "dimensions": 1024,
+            }
         else:
             request = build_answer_request(
                 protocol=connection.protocol,
@@ -73,20 +81,39 @@ def probe_connection(connection: ModelConnection, *, client: httpx.Client | None
                         "message": "服务已响应，但返回内容过大或超时。",
                     }
                 raw.extend(chunk)
-        payload = json.loads(raw)
+        payload: object = json.loads(raw)
         if isinstance(connection, EmbeddingConnection):
-            data = payload["data"]
-            vector = data[0]["embedding"]
+            if not isinstance(payload, dict):
+                raise TypeError("invalid embedding payload")
+            raw_data = cast(dict[object, object], payload)["data"]
+            if not isinstance(raw_data, list):
+                raise TypeError("invalid embedding data list")
+            data = cast(list[object], raw_data)
+            first = data[0]
+            if not isinstance(first, dict):
+                raise TypeError("invalid embedding item")
+            first_item = cast(dict[object, object], first)
+            raw_vector = first_item["embedding"]
+            if not isinstance(raw_vector, list):
+                raise TypeError("invalid embedding vector")
+            vector = cast(list[object], raw_vector)
             valid = (
                 len(data) == 1
-                and data[0]["index"] == 0
+                and first_item["index"] == 0
                 and len(vector) == 1024
-                and all(type(v) in (int, float) and math.isfinite(v) for v in vector)
+                and all(
+                    isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+                    for v in vector
+                )
             )
         else:
             text = extract_answer_text(protocol=connection.protocol, payload=payload)
-            decoded = json.loads(text)
-            valid = isinstance(decoded, dict) and set(decoded) == {"ok"} and decoded["ok"] is True
+            decoded: object = json.loads(text)
+            if isinstance(decoded, dict):
+                decoded_map = cast(dict[object, object], decoded)
+                valid = set(decoded_map) == {"ok"} and decoded_map["ok"] is True
+            else:
+                valid = False
         return {
             "connected": True,
             "callSucceeded": valid,
@@ -119,15 +146,19 @@ def probe_connection(connection: ModelConnection, *, client: httpx.Client | None
             client.close()
 
 
-def probe_model_settings(directory, payload):
-    if not isinstance(payload, dict) or set(payload) != {"configuration", "kind", "modelId"}:
+def probe_model_settings(directory: Path, payload: object) -> dict[str, object]:
+    if not isinstance(payload, dict):
         raise ModelSettingsError("测试请求格式无效。")
-    models = prepare_model_update(directory, payload["configuration"])
-    if payload["kind"] == "embedding":
+    request = cast(dict[object, object], payload)
+    if set(request) != {"configuration", "kind", "modelId"}:
+        raise ModelSettingsError("测试请求格式无效。")
+    models = prepare_model_update(directory, request["configuration"])
+    connection: ModelConnection | None
+    if request["kind"] == "embedding":
         connection = models.embedding
-    elif payload["kind"] == "answer":
+    elif request["kind"] == "answer":
         connection = next(
-            (item for item in models.answer_models if item.id == payload["modelId"]), None
+            (item for item in models.answer_models if item.id == request["modelId"]), None
         )
     else:
         raise ModelSettingsError("请选择要测试的模型用途。")

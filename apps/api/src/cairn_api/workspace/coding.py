@@ -57,6 +57,8 @@ from cairn_api.workspace.editor import FileDocument, RepositoryEditor, SaveFileR
 from cairn_api.workspace.local import DesktopWorkspace
 
 ACTIVE = {'queued', 'running', 'awaiting_approval', 'cancelling'}
+OUTPUT_FLUSH_INTERVAL_SECONDS = 0.5
+OUTPUT_FLUSH_BYTES = 16_384
 logger = logging.getLogger(__name__)
 
 
@@ -100,6 +102,9 @@ class CodingRunner:
         self.runs: dict[UUID, CodingRun] = {}
         self.executions: dict[UUID, Execution] = {}
         self.delivering: set[UUID] = set()
+        self._pending_output_bytes: dict[UUID, int] = {}
+        self._last_output_flush: dict[UUID, float] = {}
+        self._repo_locks: dict[Path, threading.Lock] = {}
         self.concurrency = 2
         self.closed = False
         try:
@@ -145,6 +150,15 @@ class CodingRunner:
             if temporary and os.path.exists(temporary):
                 os.unlink(temporary)
 
+    def _repo_lock(self, repository_path: str) -> threading.Lock:
+        key = Path(repository_path).resolve()
+        with self.workspace.lock:
+            lock = self._repo_locks.get(key)
+            if lock is None:
+                lock = threading.Lock()
+                self._repo_locks[key] = lock
+            return lock
+
     def _event(self, run: CodingRun, kind: CodingEventKind, message: str,
                *, path: str | None = None, exit_code: int | None = None) -> None:
         with self.workspace.lock:
@@ -155,7 +169,21 @@ class CodingRunner:
                 if len(run.events) >= 998 and kind not in {'error', 'cancelled', 'interrupted', 'finished'}:
                     raise problem('coding_event_limit', '运行记录达到上限，已停止执行并保留现有记录')
                 run.events.append(CodingEvent(id=len(run.events), at=run.updated_at, kind=kind, message=message, path=path, exit_code=exit_code))
-            self._save(run)
+            if kind == 'output':
+                now = time.monotonic()
+                buffered = self._pending_output_bytes.get(run.id, 0) + len(message.encode('utf-8'))
+                self._pending_output_bytes[run.id] = buffered
+                last_flush = self._last_output_flush.setdefault(run.id, now)
+                if buffered >= OUTPUT_FLUSH_BYTES or (
+                    buffered > 0 and (now - last_flush) >= OUTPUT_FLUSH_INTERVAL_SECONDS
+                ):
+                    self._save(run)
+                    self._pending_output_bytes.pop(run.id, None)
+                    self._last_output_flush[run.id] = now
+            else:
+                self._save(run)
+                self._pending_output_bytes.pop(run.id, None)
+                self._last_output_flush[run.id] = time.monotonic()
 
     def require_idle(self, user: UUID, project: UUID) -> None:
         if (any(item.run.user_id == user and item.run.project_id == project for item in self.executions.values())
@@ -170,6 +198,7 @@ class CodingRunner:
             run.delivery = delivery.model_copy(deep=True)
             run.updated_at = datetime.now(UTC)
             self._save(run)
+            self._pending_output_bytes.pop(run_id, None)
             self.runs[run_id] = run
             return self._view(run)
 
@@ -314,6 +343,19 @@ class CodingRunner:
         for execution in executions:
             if execution.thread:
                 execution.thread.join(timeout=3)
+        with self.workspace.lock:
+            for run_id, buffered in list(self._pending_output_bytes.items()):
+                if buffered <= 0:
+                    continue
+                run = self.runs.get(run_id)
+                if run is None:
+                    continue
+                try:
+                    self._save(run)
+                except ApiProblem:
+                    logger.error('Cannot persist buffered output for coding run %s during close', run.id)
+            self._pending_output_bytes.clear()
+            self._last_output_flush.clear()
 
     def _execute(self, execution: Execution) -> None:
         run = execution.run
@@ -390,7 +432,10 @@ class CodingRunner:
         try:
             check()
             authorize()
-            create_worktree(self.workspace, run)
+            assert run.repository_path is not None
+            with self._repo_lock(run.repository_path):
+                check()
+                create_worktree(self.workspace, run)
             with self.workspace.lock:
                 run.workspace_id = editor.context()[3]
                 check()
@@ -515,6 +560,13 @@ class CodingRunner:
             self._finish_failure(run, 'failed', 'coding_execution_failed', f'执行出现未预期错误，运行编号：{run.id}')
         finally:
             with self.workspace.lock:
+                if self._pending_output_bytes.get(run.id, 0) > 0:
+                    try:
+                        self._save(run)
+                    except ApiProblem:
+                        logger.error('Cannot persist buffered output for coding run %s', run.id)
+                self._pending_output_bytes.pop(run.id, None)
+                self._last_output_flush.pop(run.id, None)
                 self.executions.pop(run.id, None)
                 self._schedule()
 

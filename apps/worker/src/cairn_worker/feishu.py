@@ -248,7 +248,7 @@ class FeishuDocumentClient:
             method="POST",
         )
         payload = self._request_json(request, limit=_TOKEN_RESPONSE_LIMIT)
-        self._check_business_code(payload)
+        self._check_business_code(payload, token_endpoint=True)
         token = _valid_utf8_text(payload.get("tenant_access_token"), maximum_length=_MAXIMUM_TOKEN_LENGTH)
         expire = payload.get("expire")
         if (
@@ -312,13 +312,21 @@ class FeishuDocumentClient:
         )
         return self._request_json(request, limit=self._maximum_response_bytes)
 
-    def _check_business_code(self, payload: Mapping[str, object], *, document_endpoint: bool = False) -> None:
+    def _check_business_code(
+        self,
+        payload: Mapping[str, object],
+        *,
+        token_endpoint: bool = False,
+        document_endpoint: bool = False,
+    ) -> None:
         code = payload.get("code")
         if isinstance(code, bool) or not isinstance(code, int):
             raise _failure("feishu_invalid_response")
         if code != 0:
             self._cached_token = None
             self._token_expires_at = 0.0
+            if token_endpoint:
+                raise _failure("feishu_auth_failed")
             if document_endpoint:
                 if code in {1770002, 1770003}:
                     raise _failure("feishu_not_found")

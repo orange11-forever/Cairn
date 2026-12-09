@@ -1,6 +1,8 @@
+import tracemalloc
 import warnings
 from io import BytesIO
 from itertools import pairwise
+from time import monotonic
 from typing import Any, cast
 from zipfile import ZIP_DEFLATED, ZipFile
 
@@ -850,3 +852,180 @@ def test_docx_parser_validates_all_members_before_document_construction(
         DocxParser().parse(BytesIO(package))
     assert caught.value.code == "parser_failed"
     assert constructed[0] is False
+
+
+@pytest.mark.parametrize(
+    "content_type",
+    [
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml",
+        "application/octet-stream",
+    ],
+    ids=("xml-content-type", "octet-stream-content-type"),
+)
+def test_docx_parser_rejects_entity_declaration_in_non_xml_styles_part(
+    monkeypatch: pytest.MonkeyPatch,
+    content_type: str,
+) -> None:
+    """Break caught: renamed word/styles.dat must not bypass OPC XML entity scanning."""
+    from cairn_worker.parsers import docx as docx_parser
+
+    base = _structured_docx()
+    entries: list[tuple[str, bytes]] = []
+    with ZipFile(BytesIO(base), "r") as source:
+        for member in source.infolist():
+            data = source.read(member)
+            if member.filename == "word/styles.xml":
+                hostile = data.replace(
+                    b"<w:styles",
+                    b'<!DOCTYPE w:styles [<!ENTITY xxe SYSTEM "file:///private">]><w:styles',
+                    1,
+                )
+                entries.append(("word/styles.dat", hostile))
+            elif member.filename == "word/_rels/document.xml.rels":
+                entries.append(
+                    (member.filename, data.replace(b'Target="styles.xml"', b'Target="styles.dat"'))
+                )
+            elif member.filename == "[Content_Types].xml":
+                updated = data.replace(
+                    b'PartName="/word/styles.xml"',
+                    b'PartName="/word/styles.dat"',
+                ).replace(
+                    b"application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml",
+                    content_type.encode(),
+                )
+                entries.append((member.filename, updated))
+            else:
+                entries.append((member.filename, data))
+    entries.sort(key=lambda item: 0 if item[0] == "word/styles.dat" else 1)
+    output = BytesIO()
+    with ZipFile(output, "w", compression=ZIP_DEFLATED) as target:
+        for name, data in entries:
+            target.writestr(name, data)
+
+    constructed = [False]
+
+    def unexpected_document(*args: object, **kwargs: object) -> object:
+        del args, kwargs
+        constructed[0] = True
+        raise AssertionError("hostile renamed styles part reached python-docx")
+
+    monkeypatch.setattr(docx_parser, "Document", unexpected_document)
+    with pytest.raises(WorkerFailure) as caught:
+        DocxParser().parse(BytesIO(output.getvalue()))
+    assert caught.value.code == "parser_failed"
+    assert caught.value.retryable is False
+    assert constructed == [False]
+
+
+def test_docx_parser_accepts_legitimate_binary_image_part_in_media() -> None:
+    """Break caught: OPC XML sniffing must not reject valid PNG/JPEG media binaries."""
+    from PIL import Image
+
+    image_buffer = BytesIO()
+    Image.new("RGB", (4, 4), color=(10, 20, 30)).save(image_buffer, format="PNG")
+    png_bytes = image_buffer.getvalue()
+
+    package = _structured_docx()
+    with ZipFile(BytesIO(package), "r") as source:
+        rels = source.read("word/_rels/document.xml.rels")
+        content_types = source.read("[Content_Types].xml")
+    rels = rels.replace(
+        b"</Relationships>",
+        b'<Relationship Id="rImg1" '
+        b'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" '
+        b'Target="media/image1.png"/></Relationships>',
+    )
+    if b'Extension="png"' not in content_types:
+        content_types = content_types.replace(
+            b"</Types>",
+            b'<Default Extension="png" ContentType="image/png"/></Types>',
+        )
+    package = _replace_members(
+        package,
+        {
+            "word/_rels/document.xml.rels": rels,
+            "[Content_Types].xml": content_types,
+        },
+    )
+    package = _append_member(package, "word/media/image1.png", png_bytes)
+
+    blocks = DocxParser().parse(BytesIO(package))
+    assert any(block.text == "Visible 世界" for block in blocks)
+
+
+def test_docx_parser_handles_huge_grid_span_without_memory_exhaustion() -> None:
+    """Break caught: absurd <w:gridSpan> must not materialize repeated python-docx cells."""
+    document = Document()
+    table = document.add_table(rows=1, cols=2)
+    table.cell(0, 0).text = "wide cell"
+    table.cell(0, 1).text = "right"
+    nested = table.cell(0, 0).add_table(rows=1, cols=1)
+    nested.cell(0, 0).text = "nested wide"
+    package = _save_docx(document)
+    with ZipFile(BytesIO(package), "r") as source:
+        xml = source.read("word/document.xml")
+    assert b"<w:tcPr>" in xml
+    xml = xml.replace(
+        b"<w:tcPr>",
+        b'<w:tcPr><w:gridSpan w:val="500000000"/>',
+    )
+    crafted = _replace_member(package, "word/document.xml", xml)
+
+    started = monotonic()
+    tracemalloc.start()
+    try:
+        blocks = DocxParser().parse(BytesIO(crafted))
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    elapsed = monotonic() - started
+
+    assert [block.text for block in blocks] == ["wide cell\nnested wide\tright"]
+    assert elapsed < 5.0
+    assert peak < 16 * 1024 * 1024
+
+
+def test_docx_parser_skips_mc_fallback_inside_alternate_content() -> None:
+    """Break caught: modern Word text boxes/shapes must not be extracted twice from mc:Fallback."""
+    document = Document()
+    document.add_paragraph("body-anchor")
+    document.add_paragraph("inline-anchor")
+    table = document.add_table(rows=1, cols=1)
+    table.cell(0, 0).text = "cell-anchor"
+    package = _save_docx(document)
+    with ZipFile(BytesIO(package)) as source:
+        xml = source.read("word/document.xml")
+
+    mc_ns = b'xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"'
+    body_alt = (
+        b"<mc:AlternateContent " + mc_ns + b">"
+        b'<mc:Choice Requires="wps"><w:p><w:r><w:t>Body Choice</w:t></w:r></w:p></mc:Choice>'
+        b"<mc:Fallback><w:p><w:r><w:t>Body Fallback</w:t></w:r></w:p></mc:Fallback>"
+        b"</mc:AlternateContent>"
+    )
+    inline_alt = (
+        b"<w:p>"
+        b"<mc:AlternateContent " + mc_ns + b">"
+        b'<mc:Choice Requires="wps"><w:drawing><w:txbxContent>'
+        b"<w:p><w:r><w:t>Shape Choice</w:t></w:r></w:p>"
+        b"</w:txbxContent></w:drawing></mc:Choice>"
+        b"<mc:Fallback><w:pict><w:txbxContent>"
+        b"<w:p><w:r><w:t>Shape Fallback</w:t></w:r></w:p>"
+        b"</w:txbxContent></w:pict></mc:Fallback>"
+        b"</mc:AlternateContent>"
+        b"</w:p>"
+    )
+    cell_alt = (
+        b"<mc:AlternateContent " + mc_ns + b">"
+        b'<mc:Choice Requires="wps"><w:p><w:r><w:t>Cell Choice</w:t></w:r></w:p></mc:Choice>'
+        b"<mc:Fallback><w:p><w:r><w:t>Cell Fallback</w:t></w:r></w:p></mc:Fallback>"
+        b"</mc:AlternateContent>"
+    )
+    xml = xml.replace(b"<w:p><w:r><w:t>body-anchor</w:t></w:r></w:p>", body_alt, 1)
+    xml = xml.replace(b"<w:p><w:r><w:t>inline-anchor</w:t></w:r></w:p>", inline_alt, 1)
+    xml = xml.replace(b"<w:p><w:r><w:t>cell-anchor</w:t></w:r></w:p>", cell_alt, 1)
+
+    blocks = DocxParser().parse(BytesIO(_replace_member(package, "word/document.xml", xml)))
+
+    assert [block.text for block in blocks] == ["Body Choice", "Shape Choice", "Cell Choice"]
+    assert all("Fallback" not in block.text for block in blocks)

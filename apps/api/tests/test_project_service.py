@@ -706,3 +706,55 @@ def test_task_repository_query_is_tenant_and_project_scoped_and_bounded() -> Non
     assert "tasks.project_id" in sql
     assert "ORDER BY tasks.created_at, tasks.id" in sql
     assert statement._limit_clause.value == 3
+
+
+def test_lock_organization_and_assignee_use_shared_locks_and_list_dependencies_is_unlocked(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from cairn_api.projects import task_repository
+    from cairn_api.projects.graph_service import ProjectGraphService
+    from sqlalchemy.dialects import postgresql
+
+    org_id = uuid4()
+    identity = _identity(org_id)
+    project = _project(org_id)
+    task = _task(org_id, project.id)
+
+    session = MagicMock(spec=Session)
+    session.scalar.return_value = org_id
+    service = ProjectService(session)
+    service._lock_organization(identity)  # pyright: ignore[reportPrivateUsage]
+    org_sql = str(session.scalar.call_args.args[0].compile(dialect=postgresql.dialect()))
+    assert "FOR SHARE" in org_sql
+    assert "FOR KEY SHARE" not in org_sql
+    assert "FOR NO KEY UPDATE" not in org_sql
+
+    session.scalar.reset_mock()
+    session.scalar.side_effect = [MagicMock(), uuid4()]
+    service._validate_assignee(identity, project.id, uuid4())  # pyright: ignore[reportPrivateUsage]
+    member_sql = str(
+        session.scalar.call_args_list[0].args[0].compile(dialect=postgresql.dialect())
+    )
+    assert "FOR SHARE OF memberships" in member_sql
+
+    policy = MagicMock(spec=AuthorizationPolicy)
+    policy.require_project.return_value = project
+    monkeypatch.setattr(repository, "get_task", MagicMock(return_value=task))
+    monkeypatch.setattr(task_repository, "list_dependencies", MagicMock(return_value=([], None)))
+    ProjectService(session, policy=policy).list_dependencies(
+        identity=identity, task_id=task.id, cursor=None, limit=20
+    )
+    policy.require_project.assert_called_once_with(identity, project.id, ProjectPermission.READ)
+
+    graph_session = MagicMock(spec=Session)
+    graph_session.scalars.side_effect = [[], [], [], []]
+    graph_policy = MagicMock(spec=AuthorizationPolicy)
+    graph_policy.require_project.return_value = project
+    ProjectGraphService(graph_session, policy=graph_policy).read(
+        identity=identity, project_id=project.id
+    )
+    isolation_sql = str(graph_session.execute.call_args.args[0])
+    assert "REPEATABLE READ, READ ONLY" in isolation_sql
+    graph_policy.require_project.assert_called_once_with(
+        identity, project.id, ProjectPermission.READ, verify_live_actor=True
+    )

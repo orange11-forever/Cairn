@@ -219,3 +219,62 @@ def test_cleanup_command_closes_database_when_object_store_creation_fails(
     assert captured.out == ""
     assert "upload-cleanup failed" in captured.err
     database.dispose.assert_called_once_with()
+
+
+def test_cleanup_deletes_objects_outside_transactions_within_bounded_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from contextlib import contextmanager
+    from typing import Self
+
+    events: list[str] = []
+
+    class TrackingSession:
+        def __enter__(self) -> Self:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+        @contextmanager
+        def begin(self):
+            events.append("tx_enter")
+            try:
+                yield
+            finally:
+                events.append("tx_exit")
+
+        def delete(self, _obj: object) -> None:
+            events.append("session_delete")
+
+        def execute(self, _stmt: object) -> None:
+            events.append("db_delete")
+
+    database = cast(Database, SimpleNamespace(session_factory=lambda: TrackingSession()))
+
+    def record_delete(*, object_key: str) -> None:
+        events.append(f"s3_delete:{object_key}")
+
+    store = Mock(spec=ObjectStore)
+    store.delete_object.side_effect = record_delete
+
+    batch_one = [Mock(id=uuid4(), object_key="k1"), Mock(id=uuid4(), object_key="k2")]
+    find_orphans = Mock(return_value=batch_one)
+    monkeypatch.setattr(upload_cleanup, "claim_expired_uploads", Mock(return_value=[]))
+    monkeypatch.setattr(upload_cleanup, "find_orphan_upload_objects", find_orphans)
+    monkeypatch.setattr(upload_cleanup, "object_key_is_referenced", Mock(return_value=False))
+
+    result = run_upload_cleanup(database=database, object_store=store, now=lambda: NOW, limit=2)
+
+    assert result.objects_deleted == 2
+    assert find_orphans.call_count == 1
+    assert find_orphans.call_args.kwargs["limit"] == 2
+    # Every S3 delete happens strictly between tx_exit and the next tx_enter.
+    in_tx = False
+    for event in events:
+        if event == "tx_enter":
+            in_tx = True
+        elif event == "tx_exit":
+            in_tx = False
+        elif event.startswith("s3_delete:"):
+            assert in_tx is False, f"{event} ran inside a database transaction"

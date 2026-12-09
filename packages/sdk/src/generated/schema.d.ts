@@ -15189,6 +15189,8 @@ export interface operations {
                     "Cache-Control"?: "private, no-store";
                     /** @description 按服务配置过期的附件下载地址 */
                     Location?: string;
+                    /** @description 防止重定向到短期附件下载地址时泄漏来源页地址 */
+                    "Referrer-Policy"?: "no-referrer";
                     /** @description 请求追踪标识 */
                     "X-Request-ID"?: string;
                     [name: string]: unknown;

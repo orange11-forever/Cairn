@@ -88,10 +88,11 @@ export function knowledgeRequestError(
   context: string,
   signal: AbortSignal,
 ): ApiError {
-  if (error instanceof ApiError) return error;
   if (signal.aborted) {
+    if (error instanceof ApiError && error.kind === "aborted") return error;
     return new ApiError("aborted", "请求已被取消", { context, cause: error });
   }
+  if (error instanceof ApiError) return error;
   return new ApiError("network", "无法连接服务器，请检查网络", {
     context,
     cause: error,

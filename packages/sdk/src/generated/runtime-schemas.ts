@@ -737,6 +737,7 @@ export const componentSchemas = {
         "anyOf": [
           {
             "maxLength": 90000,
+            "pattern": "^data:image/png;base64,[A-Za-z0-9+/]+={0,2}$",
             "type": "string"
           },
           {
@@ -798,6 +799,7 @@ export const componentSchemas = {
         "anyOf": [
           {
             "maxLength": 90000,
+            "pattern": "^data:image/png;base64,[A-Za-z0-9+/]+={0,2}$",
             "type": "string"
           },
           {
@@ -859,6 +861,7 @@ export const componentSchemas = {
         "anyOf": [
           {
             "maxLength": 90000,
+            "pattern": "^data:image/png;base64,[A-Za-z0-9+/]+={0,2}$",
             "type": "string"
           },
           {
@@ -1797,6 +1800,7 @@ export const componentSchemas = {
       "prUrl": {
         "anyOf": [
           {
+            "pattern": "^https://github\\.com/[A-Za-z0-9-]+/[A-Za-z0-9_.-]+/pull/[1-9][0-9]*$",
             "type": "string"
           },
           {

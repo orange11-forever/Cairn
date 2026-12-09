@@ -166,18 +166,35 @@ def extract_answer_text(*, protocol: str, payload: object) -> str:
         if len(messages) != 1:
             raise AnswerProtocolError()
         parts = _list(messages[0].get("content"))
-        if len(parts) != 1 or _dict(parts[0]).get("type") != "output_text":
+        if not parts:
             raise AnswerProtocolError()
-        return _text(_dict(parts[0]).get("text"))
+        output_texts: list[str] = []
+        for raw in parts:
+            part = _dict(raw)
+            if part.get("type") != "output_text" or part.get("refusal"):
+                raise AnswerProtocolError()
+            part_text = part.get("text")
+            if not isinstance(part_text, str):
+                raise AnswerProtocolError()
+            output_texts.append(part_text)
+        return _text("".join(output_texts))
     if protocol == "anthropic":
         if body.get("stop_reason") != "end_turn" or body.get("refusal"):
             raise AnswerProtocolError()
         texts: list[str] = []
         for raw in _list(body.get("content")):
             part = _dict(raw)
-            if part.get("type") != "text" or part.get("refusal"):
+            part_type = part.get("type")
+            if part_type in {"thinking", "redacted_thinking"}:
+                continue
+            if part_type != "text" or part.get("refusal"):
                 raise AnswerProtocolError()
-            texts.append(_text(part.get("text")))
+            part_text = part.get("text")
+            if not isinstance(part_text, str):
+                raise AnswerProtocolError()
+            texts.append(part_text)
+        if not texts:
+            raise AnswerProtocolError()
         return _text("".join(texts))
     if protocol == "gemini":
         prompt_feedback = body.get("promptFeedback")

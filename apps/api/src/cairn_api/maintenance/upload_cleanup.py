@@ -7,7 +7,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
-from sqlalchemy import exists, select
+from sqlalchemy import delete, exists, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -139,7 +139,11 @@ def run_upload_cleanup(
     current_time = (now or (lambda: datetime.now(UTC)))()
     with database.session_factory() as session, session.begin():
         expired = claim_expired_uploads(session, now=current_time, limit=limit)
-        for upload, item in expired:
+        ordered = sorted(
+            expired,
+            key=lambda pair: (str(pair[0].org_id), str(pair[0].project_id), str(pair[0].id)),
+        )
+        for upload, item in ordered:
             mark_expired_upload(session, upload=upload, item=item, failed_at=current_time)
             refresh_expired_batch(session, upload=upload, now=current_time)
             add_audit_log(
@@ -178,20 +182,24 @@ def run_upload_cleanup(
     deleted = 0
     missing = 0
     preserved = 0
+    unreferenced: list[tuple[object, str]] = []
     with database.session_factory() as session, session.begin():
         candidates = find_orphan_upload_objects(session, limit=limit)
         for upload in candidates:
             if object_key_is_referenced(session, object_key=upload.object_key):
                 preserved += 1
                 session.delete(upload)
-                continue
-            try:
-                object_store.delete_object(object_key=upload.object_key)
-            except ObjectNotFound:
-                missing += 1
             else:
-                deleted += 1
-            session.delete(upload)
+                unreferenced.append((upload.id, upload.object_key))
+    for upload_id, object_key in unreferenced:
+        try:
+            object_store.delete_object(object_key=object_key)
+        except ObjectNotFound:
+            missing += 1
+        else:
+            deleted += 1
+        with database.session_factory() as session, session.begin():
+            session.execute(delete(UploadSession).where(UploadSession.id == upload_id))
     return CleanupResult(
         uploads_expired=len(expired),
         objects_deleted=deleted,

@@ -2,6 +2,7 @@ import math
 import re
 from datetime import date, datetime, time
 from io import BytesIO
+from pathlib import PurePosixPath
 from typing import Any, BinaryIO, cast
 from xml.parsers import expat
 from zipfile import ZipFile
@@ -19,7 +20,11 @@ from cairn_worker.parsers import (
     read_parser_source,
 )
 from cairn_worker.parsers.limits import PARSER_SOURCE_MAX_BYTES, ensure_block_capacity
-from cairn_worker.parsers.office_safety import validate_opc_package
+from cairn_worker.parsers.office_safety import (
+    canonical_opc_path,
+    resolve_opc_relationship_target,
+    validate_opc_package,
+)
 
 XLSX_ROWS_PER_BLOCK = 50
 XLSX_MAX_SHEETS = 1_000
@@ -100,13 +105,117 @@ def _sheet_bounds(worksheet: Worksheet) -> tuple[int, int, int, int]:
     return min_column, min_row, max_column, max_row
 
 
+_WORKBOOK_CONTENT_MARKERS = (
+    "spreadsheetml.sheet.main+xml",
+    "spreadsheetml.template.main+xml",
+)
+
+
+def _discover_worksheet_members(package: ZipFile) -> list[str]:
+    canonical_to_actual: dict[str, str] = {
+        canonical_opc_path(name): name for name in package.namelist()
+    }
+    worksheet_parts: set[str] = {
+        canonical
+        for canonical in canonical_to_actual
+        if canonical.startswith("xl/worksheets/") and canonical.endswith(".xml")
+    }
+    worksheet_extensions: set[str] = set()
+    workbook_parts: set[str] = {"xl/workbook.xml"}
+
+    content_types_member = canonical_to_actual.get("[content_types].xml")
+    if content_types_member is not None:
+        ct_parser = expat.ParserCreate()
+
+        def on_content_type(element: str, attributes: dict[str, str]) -> None:
+            local = element.rsplit(":", 1)[-1]
+            content_type = attributes.get("ContentType", "").partition(";")[0].strip().casefold()
+            if local == "Default":
+                extension = attributes.get("Extension", "").strip().lstrip(".").casefold()
+                if extension and "worksheet+xml" in content_type:
+                    worksheet_extensions.add(extension)
+            elif local == "Override":
+                part_name = attributes.get("PartName", "")
+                if not part_name:
+                    return
+                canonical_part = canonical_opc_path(part_name.removeprefix("/"))
+                if "worksheet+xml" in content_type:
+                    worksheet_parts.add(canonical_part)
+                if any(marker in content_type for marker in _WORKBOOK_CONTENT_MARKERS):
+                    workbook_parts.add(canonical_part)
+
+        ct_parser.StartElementHandler = on_content_type
+        ct_parser.Parse(package.read(content_types_member), True)
+
+    if worksheet_extensions:
+        for canonical in canonical_to_actual:
+            if PurePosixPath(canonical).suffix.lstrip(".").casefold() in worksheet_extensions:
+                worksheet_parts.add(canonical)
+
+    for workbook_canonical in sorted(workbook_parts):
+        sheet_rel_ids: set[str] = set()
+        workbook_member = canonical_to_actual.get(workbook_canonical)
+        if workbook_member is not None:
+            wb_parser = expat.ParserCreate(namespace_separator=" ")
+
+            def on_workbook_element(
+                element: str,
+                attributes: dict[str, str],
+                *,
+                collected_ids: set[str] = sheet_rel_ids,
+            ) -> None:
+                local = element.rsplit(" ", 1)[-1].rsplit(":", 1)[-1]
+                if local != "sheet":
+                    return
+                for attr_name, attr_value in attributes.items():
+                    if (attr_name.endswith(" id") or attr_name == "r:id") and attr_value:
+                        collected_ids.add(attr_value)
+
+            wb_parser.StartElementHandler = on_workbook_element
+            wb_parser.Parse(package.read(workbook_member), True)
+
+        wb_path = PurePosixPath(workbook_canonical)
+        rels_canonical = (
+            f"_rels/{wb_path.name}.rels"
+            if str(wb_path.parent) == "."
+            else f"{wb_path.parent}/_rels/{wb_path.name}.rels"
+        )
+        rels_member = canonical_to_actual.get(rels_canonical)
+        if rels_member is not None:
+            rels_parser = expat.ParserCreate()
+
+            def on_relationship(
+                element: str,
+                attributes: dict[str, str],
+                *,
+                source_rels: str = rels_canonical,
+                expected_ids: set[str] = sheet_rel_ids,
+            ) -> None:
+                if element.rsplit(":", 1)[-1] != "Relationship":
+                    return
+                if attributes.get("TargetMode", "").strip().casefold() == "external":
+                    return
+                target = attributes.get("Target")
+                if not target:
+                    return
+                rel_type = attributes.get("Type", "").strip().casefold().rstrip("/")
+                rel_id = attributes.get("Id")
+                if rel_type.endswith("/worksheet") or (rel_id is not None and rel_id in expected_ids):
+                    worksheet_parts.add(resolve_opc_relationship_target(source_rels, target))
+
+            rels_parser.StartElementHandler = on_relationship
+            rels_parser.Parse(package.read(rels_member), True)
+
+    return [
+        canonical_to_actual[canonical]
+        for canonical in sorted(worksheet_parts)
+        if canonical in canonical_to_actual
+    ]
+
+
 def _preflight_worksheet_coordinates(content: bytes) -> None:
     with ZipFile(BytesIO(content), "r") as package:
-        worksheet_names = [
-            name
-            for name in package.namelist()
-            if name.startswith("xl/worksheets/") and name.endswith(".xml")
-        ]
+        worksheet_names = _discover_worksheet_members(package)
         for name in worksheet_names:
             minimum_row = XLSX_MAX_SOURCE_ROW + 1
             minimum_column = XLSX_MAX_SOURCE_COLUMN + 1
@@ -248,6 +357,8 @@ class XlsxParser(DocumentParser):
             output_bytes = 0
             utf8_lengths: dict[str, int] = {}
             for worksheet in workbook.worksheets:
+                if getattr(worksheet, "sheet_state", "visible") != "visible":
+                    continue
                 min_column, min_row, max_column, max_row = _sheet_bounds(worksheet)
                 rows: list[tuple[int, dict[int, str]]] = []
                 first_block = True

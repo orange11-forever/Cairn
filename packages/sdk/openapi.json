@@ -738,6 +738,7 @@
             "anyOf": [
               {
                 "maxLength": 90000,
+                "pattern": "^data:image/png;base64,[A-Za-z0-9+/]+={0,2}$",
                 "type": "string"
               },
               {
@@ -799,6 +800,7 @@
             "anyOf": [
               {
                 "maxLength": 90000,
+                "pattern": "^data:image/png;base64,[A-Za-z0-9+/]+={0,2}$",
                 "type": "string"
               },
               {
@@ -860,6 +862,7 @@
             "anyOf": [
               {
                 "maxLength": 90000,
+                "pattern": "^data:image/png;base64,[A-Za-z0-9+/]+={0,2}$",
                 "type": "string"
               },
               {
@@ -1798,6 +1801,7 @@
           "prUrl": {
             "anyOf": [
               {
+                "pattern": "^https://github\\.com/[A-Za-z0-9-]+/[A-Za-z0-9_.-]+/pull/[1-9][0-9]*$",
                 "type": "string"
               },
               {
@@ -26993,6 +26997,13 @@
                 "description": "按服务配置过期的附件下载地址",
                 "schema": {
                   "format": "uri",
+                  "type": "string"
+                }
+              },
+              "Referrer-Policy": {
+                "description": "防止重定向到短期附件下载地址时泄漏来源页地址",
+                "schema": {
+                  "const": "no-referrer",
                   "type": "string"
                 }
               },

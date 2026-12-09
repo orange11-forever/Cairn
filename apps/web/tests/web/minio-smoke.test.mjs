@@ -163,18 +163,35 @@ for (const version of [`${MINIO_RELEASE}-suffix`, `${MINIO_RELEASE.slice(0, -1)}
   });
 }
 
-test("MinIO CLI skips only when no Docker client is installed", async () => {
+test("MinIO CLI skips only when no Docker client is installed outside CI", async () => {
   const logs = [];
   const exitCode = await runMinioSmokeCli({
     resolveDocker: async () => {
       throw new DockerClientNotFoundError(["docker", "docker.exe"]);
     },
     log: (message) => logs.push(message),
-    reportError: () => assert.fail("absent client must not report a failure"),
+    reportError: () => assert.fail("absent client outside CI must not report a failure"),
+    environment: {},
   });
 
   assert.equal(exitCode, 0);
   assert.match(logs[0], /^SKIP: MinIO smoke unavailable:/);
+});
+
+test("MinIO CLI fails in CI when no Docker client is installed", async () => {
+  const failures = [];
+  const error = new DockerClientNotFoundError(["docker", "docker.exe"]);
+  const exitCode = await runMinioSmokeCli({
+    resolveDocker: async () => {
+      throw error;
+    },
+    log: () => assert.fail("CI must not silently skip when Docker client is missing"),
+    reportError: (message) => failures.push(message),
+    environment: { CI: "true" },
+  });
+
+  assert.equal(exitCode, 1);
+  assert.deepEqual(failures, [error.message]);
 });
 
 for (const error of [
@@ -193,5 +210,126 @@ for (const error of [
 
     assert.equal(exitCode, 1);
     assert.deepEqual(failures, [error.message]);
+  });
+}
+
+test("MinIO smoke reuses a running verification container without compose up or down", async () => {
+  const calls = [];
+  const runCommand = async (command, args, options) => {
+    calls.push({ command, args, options });
+    if (args.includes("--version")) {
+      return commandResult(`minio version ${MINIO_RELEASE} (commit-id=9e49d5e)\n`);
+    }
+    return commandResult();
+  };
+
+  await runMinioSmoke({
+    environment: {
+      PATH: "/bin",
+      CAIRN_MINIO_SMOKE_PROJECT: "cairn-verify-1234-deadbeef",
+      CAIRN_MINIO_SMOKE_ENDPOINT: "http://127.0.0.1:59000",
+      CAIRN_OBJECT_STORE_ACCESS_KEY: "proxy-verification-object-store-access",
+      CAIRN_OBJECT_STORE_SECRET_KEY: "proxy-verification-object-store-secret",
+    },
+    runCommand,
+  });
+
+  assert.equal(calls.length, 2);
+  assert.equal(calls.some(({ args }) => args.includes("up")), false);
+  assert.equal(calls.some(({ args }) => args.includes("port")), false);
+  assert.equal(calls.some(({ args }) => args.includes("down")), false);
+  assert.equal(calls[0].command, "docker");
+  assert.ok(calls[0].args.includes("cairn-verify-1234-deadbeef"));
+  assert.deepEqual(calls[0].args.slice(-5), ["exec", "-T", "minio", "minio", "--version"]);
+  assert.deepEqual(calls[1].args, [
+    "run",
+    "--package",
+    "cairn-api",
+    "python",
+    "scripts/minio-object-smoke.py",
+    "http://127.0.0.1:59000",
+  ]);
+  assert.equal(
+    calls[1].options.env.CAIRN_OBJECT_STORE_ACCESS_KEY,
+    "proxy-verification-object-store-access",
+  );
+  assert.equal(
+    calls[1].options.env.CAIRN_OBJECT_STORE_SECRET_KEY,
+    "proxy-verification-object-store-secret",
+  );
+});
+
+test("MinIO smoke reuse mode propagates failures without tearing down the shared project", async () => {
+  const calls = [];
+  const runCommand = async (command, args, options) => {
+    calls.push({ command, args, options });
+    if (args.includes("--version")) return commandResult(`minio version ${MINIO_RELEASE}\n`);
+    if (args.includes("scripts/minio-object-smoke.py")) throw new Error("shared object smoke failed");
+    return commandResult();
+  };
+
+  await assert.rejects(
+    runMinioSmoke({
+      environment: {
+        CAIRN_MINIO_SMOKE_PROJECT: "cairn-test-shared",
+        CAIRN_MINIO_SMOKE_ENDPOINT: "http://127.0.0.1:59011",
+      },
+      runCommand,
+    }),
+    /shared object smoke failed/,
+  );
+
+  assert.equal(calls.some(({ args }) => args.includes("down")), false);
+});
+
+for (const [label, environment, pattern] of [
+  [
+    "project without endpoint",
+    { CAIRN_MINIO_SMOKE_PROJECT: "cairn-verify-partial" },
+    /must both be set/,
+  ],
+  [
+    "endpoint without project",
+    { CAIRN_MINIO_SMOKE_ENDPOINT: "http://127.0.0.1:59000" },
+    /must both be set/,
+  ],
+  [
+    "unapproved reuse project name",
+    {
+      CAIRN_MINIO_SMOKE_PROJECT: "compose",
+      CAIRN_MINIO_SMOKE_ENDPOINT: "http://127.0.0.1:59000",
+    },
+    /CAIRN_MINIO_SMOKE_PROJECT must match/,
+  ],
+  [
+    "non-loopback reuse endpoint",
+    {
+      CAIRN_MINIO_SMOKE_PROJECT: "cairn-verify-bad-endpoint",
+      CAIRN_MINIO_SMOKE_ENDPOINT: "https://example.com:9000",
+    },
+    /CAIRN_MINIO_SMOKE_ENDPOINT must match/,
+  ],
+  [
+    "out-of-range reuse endpoint port",
+    {
+      CAIRN_MINIO_SMOKE_PROJECT: "cairn-verify-bad-port",
+      CAIRN_MINIO_SMOKE_ENDPOINT: "http://127.0.0.1:70000",
+    },
+    /CAIRN_MINIO_SMOKE_ENDPOINT must match/,
+  ],
+]) {
+  test(`MinIO smoke rejects ${label} before calling Docker`, async () => {
+    const calls = [];
+    await assert.rejects(
+      runMinioSmoke({
+        environment,
+        runCommand: async (...args) => {
+          calls.push(args);
+          return commandResult();
+        },
+      }),
+      pattern,
+    );
+    assert.deepEqual(calls, []);
   });
 }

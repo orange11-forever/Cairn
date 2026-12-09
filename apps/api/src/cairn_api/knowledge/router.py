@@ -392,6 +392,10 @@ def delete_knowledge_resource(
                     "description": "按服务配置过期的附件下载地址",
                     "schema": {"type": "string", "format": "uri"},
                 },
+                "Referrer-Policy": {
+                    "description": "防止重定向到短期附件下载地址时泄漏来源页地址",
+                    "schema": {"type": "string", "const": "no-referrer"},
+                },
             },
         },
         **RESOURCE_READ_ERRORS,
@@ -416,7 +420,11 @@ def download_knowledge_resource(
         resource_id=resource_id,
         audit=audit,
     )
-    return RedirectResponse(url=url, status_code=status.HTTP_307_TEMPORARY_REDIRECT)
+    return RedirectResponse(
+        url=url,
+        status_code=status.HTTP_307_TEMPORARY_REDIRECT,
+        headers={"Referrer-Policy": "no-referrer"},
+    )
 
 
 @router.get(

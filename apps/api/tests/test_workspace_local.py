@@ -150,3 +150,75 @@ print(workspace.run_git(['probe'],timeout=2))
     output, error = process.communicate()
     assert process.returncode == 0, error
     assert output.strip() == "completed"
+
+
+def test_clone_and_binding_guard_do_not_hold_workspace_lock_during_slow_git(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+
+    from cairn_api.workspace.local import DesktopWorkspace
+    from cairn_api.workspace.schemas import GitHubRepository
+
+    data = data_directory(tmp_path)
+    workspace = DesktopWorkspace(
+        data, Path("/usr/bin/git"), "cairn-test", base64.b64encode, base64.b64decode
+    )
+    user, project = uuid4(), uuid4()
+    dest = tmp_path / "cloned-repo"
+    clone_entered = threading.Event()
+    allow_clone_finish = threading.Event()
+    lock_available_during_clone = False
+    concurrent_rejected_code: str | None = None
+
+    real_run_git = workspace.run_git
+
+    def slow_run_git(arguments: list[str], **kwargs: object) -> str | None:
+        if arguments and arguments[0] == "clone":
+            clone_entered.set()
+            assert allow_clone_finish.wait(timeout=5)
+            subprocess.run(["git", "-C", str(dest), "init", "-b", "main"], check=True)
+            subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(dest),
+                    "remote",
+                    "add",
+                    "origin",
+                    "https://github.com/octo/project.git",
+                ],
+                check=True,
+            )
+            return ""
+        return real_run_git(arguments, **kwargs)  # pyright: ignore[reportArgumentType]
+
+    monkeypatch.setattr(workspace, "run_git", slow_run_git)
+    remote = GitHubRepository(
+        id=42, full_name="octo/project", private=True, default_branch="main", can_push=True
+    )
+
+    def run_clone() -> None:
+        with workspace.binding_guard(user, project):
+            workspace.clone(user, project, remote, str(dest), "secret-token")
+
+    worker = threading.Thread(target=run_clone)
+    worker.start()
+    try:
+        assert clone_entered.wait(timeout=5)
+        # Another thread must acquire workspace.lock immediately while git clone runs.
+        acquired = workspace.lock.acquire(blocking=False)
+        if acquired:
+            lock_available_during_clone = True
+            workspace.lock.release()
+        with pytest.raises(ApiProblem) as conflict, workspace.binding_guard(user, project):
+            pass
+        concurrent_rejected_code = conflict.value.code
+    finally:
+        allow_clone_finish.set()
+        worker.join(timeout=5)
+
+    assert lock_available_during_clone is True
+    assert concurrent_rejected_code == "workspace_binding_in_progress"
+    saved = workspace.binding(user, project)
+    assert saved is not None and saved.local_path == str(dest.resolve())

@@ -1,3 +1,5 @@
+import logging
+from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
@@ -25,6 +27,8 @@ from cairn_api.knowledge.source_schemas import (
 from cairn_api.knowledge.source_sync_queue import queue_locked_source_sync
 from cairn_api.pagination import page_by_timestamp
 from cairn_api.projects.models import OutboxEvent
+
+logger = logging.getLogger(__name__)
 
 
 def _not_found() -> ApiProblem:
@@ -295,13 +299,48 @@ class KnowledgeSourceService:
         if not syncs:
             return KnowledgeSourceSyncPage(items=[], next_cursor=next_cursor)
         jobs = {
-            job.target_id: job for job in self._session.scalars(
-                select(IngestionJob).where(IngestionJob.org_id == identity.organization.id,
-                    IngestionJob.project_id == project_id, IngestionJob.job_kind == JobKind.SYNC_FEISHU_SOURCE,
-                    IngestionJob.target_id.in_([sync.id for sync in syncs]))
+            job.target_id: job
+            for job in self._session.scalars(
+                select(IngestionJob).where(
+                    IngestionJob.org_id == identity.organization.id,
+                    IngestionJob.project_id == project_id,
+                    IngestionJob.job_kind == JobKind.SYNC_FEISHU_SOURCE,
+                    IngestionJob.target_id.in_([sync.id for sync in syncs]),
+                )
             )
         }
-        return KnowledgeSourceSyncPage(items=[self._sync_response(sync, jobs[sync.id]) for sync in syncs], next_cursor=next_cursor)
+        paired: list[tuple[KnowledgeSourceSync, IngestionJob]] = []
+        for sync in syncs:
+            job = jobs.get(sync.id)
+            if job is None:
+                logger.warning(
+                    "Skipping knowledge source sync %s without matching ingestion job", sync.id
+                )
+                continue
+            paired.append((sync, job))
+        version_ids = {
+            sync.resource_version_id
+            for sync, _ in paired
+            if sync.resource_version_id is not None
+        }
+        versions = (
+            {
+                version.id: version
+                for version in self._session.scalars(
+                    select(KnowledgeResourceVersion).where(
+                        KnowledgeResourceVersion.org_id == identity.organization.id,
+                        KnowledgeResourceVersion.project_id == project_id,
+                        KnowledgeResourceVersion.id.in_(version_ids),
+                    )
+                )
+            }
+            if version_ids
+            else {}
+        )
+        return KnowledgeSourceSyncPage(
+            items=[self._sync_response(sync, job, versions=versions) for sync, job in paired],
+            next_cursor=next_cursor,
+        )
 
     def get_sync(
         self,
@@ -332,8 +371,19 @@ class KnowledgeSourceService:
             raise _not_found()
         return self._sync_response(*row)
 
-    def _sync_response(self, sync: KnowledgeSourceSync, job: IngestionJob) -> KnowledgeSourceSyncResponse:
-        version = self._session.get(KnowledgeResourceVersion, sync.resource_version_id) if sync.resource_version_id is not None else None
+    def _sync_response(
+        self,
+        sync: KnowledgeSourceSync,
+        job: IngestionJob,
+        *,
+        versions: Mapping[UUID, KnowledgeResourceVersion] | None = None,
+    ) -> KnowledgeSourceSyncResponse:
+        if sync.resource_version_id is None:
+            version = None
+        elif versions is not None:
+            version = versions.get(sync.resource_version_id)
+        else:
+            version = self._session.get(KnowledgeResourceVersion, sync.resource_version_id)
         return KnowledgeSourceSyncResponse.model_validate(
             {
                 "id": sync.id,

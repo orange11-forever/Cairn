@@ -181,3 +181,22 @@ def test_stream_final_response_must_agree_with_emitted_text_and_closes_upstream(
             check_cancelled=lambda: None,
         )
     assert closed.is_set()
+
+
+def test_paragraph_decoder_tracks_multibyte_utf8_bytes_incrementally_and_enforces_exact_bound() -> None:
+    from cairn_api.knowledge.answer_provider import MAX_ANSWER_RESPONSE_BYTES
+    from cairn_api.knowledge.answer_streaming import ParagraphDecoder
+
+    decoder = ParagraphDecoder({"S1"}, lambda _: None)
+    # 3-byte CJK + 4-byte emoji + 1-byte ASCII = 8 bytes per unit.
+    unit = "中🚀a"
+    assert len(unit.encode("utf-8")) == 8
+    count = MAX_ANSWER_RESPONSE_BYTES // 8
+    for _ in range(count):
+        decoder.feed(unit)
+    remaining = MAX_ANSWER_RESPONSE_BYTES - count * 8
+    if remaining:
+        decoder.feed("x" * remaining)
+    assert len(decoder.text.encode("utf-8")) == MAX_ANSWER_RESPONSE_BYTES
+    with pytest.raises(AnswerProviderInvalidResponse):
+        decoder.feed("!")

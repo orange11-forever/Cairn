@@ -102,7 +102,7 @@ def test_graph_rejects_oversize_instead_of_returning_a_partial_graph(
 
 
 @pytest.mark.integration
-def test_graph_waits_for_project_mutation_before_reading_related_rows(
+def test_graph_reads_committed_snapshot_without_blocking_on_project_mutation(
     client: TestClient, database: Database
 ):
     project_id, ids = seed_graph(client, database, 2)
@@ -121,14 +121,16 @@ def test_graph_waits_for_project_mutation_before_reading_related_rows(
 
             pending = pool.submit(read_graph)
             assert started.wait(2)
-            # The graph cannot finish while its project's mutation lock is held.
-            with pytest.raises(TimeoutError):
-                pending.result(timeout=0.2)
-        response = pending.result(timeout=5)
-    assert response.status_code == 200, response.text
-    node = next(item for item in response.json()["tasks"] if item["id"] == str(ids[0]))
+            # Read-only graph snapshot must not block on an uncommitted project write lock.
+            during = pending.result(timeout=5)
+        assert during.status_code == 200, during.text
+        before_node = next(item for item in during.json()["tasks"] if item["id"] == str(ids[0]))
+        assert (before_node["title"], before_node["status"]) == ("任务 0", "todo")
+    after = client.get(f"/api/v1/projects/{project_id}/task-graph")
+    assert after.status_code == 200, after.text
+    node = next(item for item in after.json()["tasks"] if item["id"] == str(ids[0]))
     assert (node["title"], node["status"]) == ("原子更新后的任务", "done")
-    assert len(response.json()["dependencies"]) == 1
+    assert len(after.json()["dependencies"]) == 1
 
 
 @pytest.mark.integration

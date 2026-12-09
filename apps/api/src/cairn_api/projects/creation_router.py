@@ -27,8 +27,15 @@ router = APIRouter(prefix="/api/v1/project-creations", tags=["project-operations
 def creation_service(request: Request, identity: CurrentIdentity, session: SessionDependency,
                      audit: AuditContext, settings: SettingsDependency,
                      models: AnswerModelsDependency) -> ProjectCreationService:
-    return ProjectCreationService(session, identity, request.cookies.get(settings.session_cookie_name),
-                                  audit, answer_models=models)
+    return ProjectCreationService(
+        session,
+        identity,
+        request.cookies.get(settings.session_cookie_name),
+        audit,
+        answer_models=models,
+        user_limit=settings.search_user_limit_per_minute,
+        org_limit=settings.search_org_limit_per_minute,
+    )
 
 
 Service = Annotated[ProjectCreationService, Depends(creation_service)]

@@ -247,3 +247,69 @@ def test_close_unblocks_windows_input_when_shell_is_suspended(workspace: tuple[D
     finally:
         if process.is_running():
             process.kill()
+
+
+def test_ring_buffer_preserves_exact_window_and_offsets_across_many_chunks() -> None:
+    from typing import Any, cast
+
+    class FakeProcess:
+        shell = 'bash'
+
+        def __init__(self) -> None:
+            self.resized: list[tuple[int, int]] = []
+            self.closed = False
+
+        def read(self) -> str:
+            return ''
+
+        def alive(self) -> bool:
+            return True
+
+        def exit_code(self) -> int | None:
+            return None
+
+        def resize(self, cols: int, rows: int) -> None:
+            self.resized.append((cols, rows))
+
+        def close(self) -> None:
+            self.closed = True
+
+    proc = FakeProcess()
+    session = terminal.TerminalSession(cast(Any, proc), '/tmp', lambda: None)
+    try:
+        chunks = [f'{i:06d}-abcd\n' for i in range(30_000)]
+        expected_full = ''
+        for chunk in chunks:
+            session.append(chunk)
+        expected_full = ''.join(chunks)
+        expected_tail = expected_full[-terminal.OUTPUT_BUFFER_CHARS :]
+        total = len(expected_full)
+        window_start = total - terminal.OUTPUT_BUFFER_CHARS
+
+        full_snap = session.snapshot(0)
+        assert full_snap.start_offset == window_start
+        assert full_snap.next_offset == total
+        assert full_snap.output == expected_tail
+
+        mid_offset = window_start + 12345
+        mid_snap = session.snapshot(mid_offset)
+        assert mid_snap.start_offset == mid_offset
+        assert mid_snap.next_offset == total
+        assert mid_snap.output == expected_tail[12345:]
+
+        assert session.snapshot(total).output == ''
+        assert session.snapshot(total + 100).output == ''
+
+        # Resize succeeds while running and acquires input_lock.
+        session.resize(120, 40)
+        assert proc.resized == [(120, 40)]
+    finally:
+        session.stop()
+
+    assert proc.closed is True
+    assert session.status == 'stopped'
+    # Resize after stop must reject with terminal_closed and preserve stopped status.
+    with pytest.raises(ApiProblem) as closed_err:
+        session.resize(80, 24)
+    assert closed_err.value.code == 'terminal_closed'
+    assert session.status == 'stopped'

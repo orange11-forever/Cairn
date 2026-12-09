@@ -51,6 +51,7 @@ class ProjectCreationService(ProjectOperationService):
     def preview_creation(self, payload: ProjectOperationPreviewRequest) -> ProjectCreationPreviewResponse:
         with self._session.begin():
             self._creation_guard()
+            self._reserve_rate_limit()
             model = selected_answer_model(self._answer_models, None)
         try:
             if not callable(getattr(model.provider, "suggest_project_operation", None)):

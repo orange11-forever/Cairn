@@ -142,7 +142,7 @@ function useConversationState({ organizationId, userId, projectId, generation, c
       id = crypto.randomUUID();
       const next = new URLSearchParams(params); next.set("conversation", id); next.set("view", "chat");
       selected.current = id;
-      navigate({ pathname: `/projects/${projectId}/knowledge`, search: next.toString() }, { replace: true });
+      navigate({ pathname: projectPath(projectId, "knowledge"), search: next.toString() }, { replace: true });
     }
     drafts.current.set(id, { value: validation.query, revision: sourceDraft.revision });
     const token: Recovery = { conversationId: id, turnId: createFirst ? null : crypto.randomUUID(), question: validation.query, draftRevision: sourceDraft.revision, assistantRevision: assistant.data.revision, skillId: selectedSkill };
@@ -226,8 +226,14 @@ function useConversationState({ organizationId, userId, projectId, generation, c
 }
 interface Scope { organizationId: string; userId: string; projectId: string; generation: number; csrfToken: string; sessionSignal: AbortSignal }
 const Context = createContext<ReturnType<typeof useConversationState> | null>(null);
+const AvailableContext = createContext(false);
 export function ProjectConversationsProvider({ children, ...scope }: Scope & { children: ReactNode }) {
   const state = useConversationState(scope);
-  return <Context.Provider value={state}>{children}</Context.Provider>;
+  return (
+    <AvailableContext.Provider value={true}>
+      <Context.Provider value={state}>{children}</Context.Provider>
+    </AvailableContext.Provider>
+  );
 }
 export const useProjectConversations = () => useContext(Context);
+export const useHasProjectConversations = () => useContext(AvailableContext);

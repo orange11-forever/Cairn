@@ -1,5 +1,6 @@
 import { afterEach, expect, test, vi } from "vitest";
 
+import { ApiError } from "../../src/api/errors.ts";
 import {
   buildKnowledgeDownloadUrl,
   fetchKnowledgeChunkContext,
@@ -551,5 +552,46 @@ test("knowledge search preserves session cancellation", async () => {
   await expect(pending).rejects.toMatchObject({
     kind: "aborted",
     context: "POST /api/v1/projects/{project_id}/knowledge/search",
+  });
+});
+
+test("aborted signal converts a late 401 session_invalid ApiError into aborted", async () => {
+  const controller = new AbortController();
+  controller.abort();
+  const late401 = new ApiError("http", "会话已失效", {
+    status: 401,
+    code: "session_invalid",
+    context: "GET /knowledge/helper",
+  });
+
+  expect(knowledgeRequestError(late401, "GET /knowledge/helper", controller.signal)).toMatchObject({
+    kind: "aborted",
+    message: "请求已被取消",
+    context: "GET /knowledge/helper",
+  });
+
+  let resolveFetch!: (response: Response) => void;
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async () => await new Promise<Response>((resolve) => { resolveFetch = resolve; })),
+  );
+  const requestController = new AbortController();
+  const pending = fetchKnowledgeResources({
+    projectId: PROJECT_ID,
+    cursor: null,
+    signal: requestController.signal,
+  });
+  await vi.waitFor(() => expect(resolveFetch).toBeDefined());
+  requestController.abort();
+  resolveFetch(
+    new Response(
+      JSON.stringify({ code: "session_invalid", message: "会话已过期", traceId: "trace-late-401" }),
+      { status: 401, headers: { "Content-Type": "application/json" } },
+    ),
+  );
+
+  await expect(pending).rejects.toMatchObject({
+    kind: "aborted",
+    message: "请求已被取消",
   });
 });

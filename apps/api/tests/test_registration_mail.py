@@ -50,7 +50,11 @@ class CaptureHandler(StreamRequestHandler):
 @pytest.fixture()
 def capture() -> Generator[MailCapture, None, None]:
     with MailCapture() as server:
-        thread = Thread(target=server.serve_forever, daemon=True)
+        thread = Thread(
+            target=server.serve_forever,
+            kwargs={"poll_interval": 0.01},
+            daemon=True,
+        )
         thread.start()
         try:
             yield server

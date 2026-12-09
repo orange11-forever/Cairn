@@ -280,3 +280,83 @@ def test_multibyte_file_limit_rejects_model_write_before_touching_disk(coding: C
     run = start(coding, [step('write_file', path='large.py', content='#' + '文' * 12000, create=True)])
     assert wait_status(coding, run.id, {'failed'}).error_code == 'coding_invalid_response'
     assert not (root / 'large.py').exists()
+
+
+def test_output_events_batch_persistence_and_flush_on_thresholds_and_close(
+    coding: CodingFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runner, user, project, _ = coding
+    saves: list[UUID] = []
+    original_save = runner._save  # pyright: ignore[reportPrivateUsage]
+
+    def counting_save(run: CodingRun) -> None:
+        saves.append(run.id)
+        original_save(run)
+
+    monkeypatch.setattr(runner, '_save', counting_save)
+
+    # 1. End-to-end rapid multi-chunk stdout batches disk flushes and flushes on command_result.
+    emit_script = 'import sys\nfor i in range(20):\n    sys.stdout.write(f"line-{i:02d}-" + "x" * 80 + "\\n")\n    sys.stdout.flush()\n'
+    run = start(coding, [
+        step('run_command', argv=[sys.executable, '-c', emit_script], purpose='test', timeout_seconds=10),
+        step('finish', summary='Batched output verified'),
+    ])
+    pending = wait_status(coding, run.id, {'awaiting_approval'}).pending_command
+    assert pending is not None
+    saves.clear()
+    runner.decide(user, project, run.id, CommandDecision(event_id=pending.event_id, approved=True, verify=True))
+    done = wait_status(coding, run.id, {'succeeded', 'failed'})
+    assert done.status == 'succeeded'
+    # approval + command_result + step(finish) + finished = 4 saves (not 20+ per-chunk saves).
+    assert len(saves) <= 6
+    reopened = CodingRunner(runner.workspace)
+    try:
+        persisted = reopened.get(user, project, run.id)
+        output_text = ''.join(e.message for e in persisted.events if e.kind == 'output')
+        assert 'line-00-' in output_text and 'line-19-' in output_text
+    finally:
+        reopened.close()
+
+    # 2. Deterministic byte threshold (16,384B), interval threshold (0.5s), non-output flush, and close().
+    clock = [100.0]
+    monkeypatch.setattr(time, 'monotonic', lambda: clock[0])
+    stored = runner.runs[run.id]
+    saves.clear()
+
+    # Small chunks within 0.5s and < 16,384 bytes do not flush to disk, but are visible in memory.
+    for _ in range(4):
+        runner._event(stored, 'output', 'a' * 1000)  # pyright: ignore[reportPrivateUsage]
+    assert len(saves) == 0
+    assert 'a' * 4000 in ''.join(e.message for e in runner.get(user, project, run.id).events)
+
+    # Crossing 16,384 buffered bytes triggers a flush.
+    runner._event(stored, 'output', 'b' * 13_000)  # pyright: ignore[reportPrivateUsage]
+    assert len(saves) == 1
+
+    # Small chunk immediately after flush is buffered; advancing clock by 0.5s flushes.
+    runner._event(stored, 'output', 'tiny-1')  # pyright: ignore[reportPrivateUsage]
+    assert len(saves) == 1
+    clock[0] += 0.5
+    runner._event(stored, 'output', 'tiny-2')  # pyright: ignore[reportPrivateUsage]
+    assert len(saves) == 2
+
+    # Non-output event always flushes immediately with any buffered output.
+    runner._event(stored, 'output', 'before-result')  # pyright: ignore[reportPrivateUsage]
+    assert len(saves) == 2
+    runner._event(stored, 'command_result', 'done', exit_code=0)  # pyright: ignore[reportPrivateUsage]
+    assert len(saves) == 3
+
+    # Buffered output remaining at close() is persisted durably.
+    runner._event(stored, 'output', 'TAIL_BEFORE_CLOSE')  # pyright: ignore[reportPrivateUsage]
+    assert len(saves) == 3
+    runner.close()
+    assert len(saves) == 4
+    reopened_after_close = CodingRunner(runner.workspace)
+    try:
+        persisted_after_close = reopened_after_close.get(user, project, run.id)
+        assert 'TAIL_BEFORE_CLOSE' in ''.join(
+            e.message for e in persisted_after_close.events if e.kind == 'output'
+        )
+    finally:
+        reopened_after_close.close()

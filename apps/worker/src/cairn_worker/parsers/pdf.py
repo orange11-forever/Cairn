@@ -237,10 +237,32 @@ def _raw_resources(owner: DictionaryObject) -> DictionaryObject | None:
     return resources
 
 
+_PDF_DELIMITERS = frozenset(b"\x00\x09\x0a\x0c\x0d\x20()<>[]{}/%")
+
+
+def _count_name_invocations(data: bytes, name: str) -> int:
+    token = name.encode("latin-1", errors="ignore")
+    if not token:
+        return 1
+    count = 0
+    start = 0
+    token_length = len(token)
+    data_length = len(data)
+    while True:
+        index = data.find(token, start)
+        if index < 0:
+            break
+        after = index + token_length
+        if after == data_length or data[after] in _PDF_DELIMITERS:
+            count += 1
+        start = after
+    return max(1, count)
+
+
 def _form_references(
     owner: DictionaryObject,
     reserve: Callable[[], None],
-) -> Iterator[object]:
+) -> Iterator[tuple[str, object]]:
     resources = _raw_resources(owner)
     if resources is None:
         return
@@ -254,7 +276,7 @@ def _form_references(
         candidate = xobjects.raw_get(name)
         resolved = candidate.get_object() if isinstance(candidate, IndirectObject) else candidate
         if isinstance(resolved, StreamObject) and resolved.get("/Subtype") == "/Form":
-            yield candidate
+            yield str(name), candidate
 
 
 def _preflight_lzw_data(data: bytes, remaining_bytes: int) -> None:
@@ -367,59 +389,104 @@ def _effective_decoder_limit(previous: int, configured: int) -> int:
 
 
 def _preflight_page_content(reader: PdfReader, pages: Sequence[object]) -> None:
-    seen: set[_ContentKey] = set()
+    ancestors: set[_ContentKey] = set()
+    verified: dict[_ContentKey, tuple[int, int, int]] = {}
     decoded_bytes = 0
     tokens = 0
     object_work = 0
 
-    def reserve() -> None:
+    def reserve(amount: int = 1) -> None:
         nonlocal object_work
-        if object_work >= PDF_MAX_CONTENT_STREAMS:
+        if object_work + amount > PDF_MAX_CONTENT_STREAMS:
             raise ValueError("PDF content exceeds stream limit")
-        object_work += 1
+        object_work += amount
 
-    def inspect(candidate: object, depth: int, *, reserved: bool = False) -> None:
+    def charge_expansion(extra_bytes: int, extra_tokens: int, extra_streams: int) -> None:
+        nonlocal decoded_bytes, tokens
+        if extra_streams > 0:
+            reserve(extra_streams)
+        if decoded_bytes + extra_bytes > PDF_MAX_AGGREGATE_DECODED_BYTES:
+            raise ValueError("PDF content exceeds aggregate decoded-byte limit")
+        decoded_bytes += extra_bytes
+        if tokens + extra_tokens > PDF_MAX_CONTENT_TOKENS:
+            raise ValueError("PDF content exceeds operator work limit")
+        tokens += extra_tokens
+
+    def inspect(
+        candidate: object,
+        depth: int,
+        *,
+        reserved: bool = False,
+    ) -> tuple[int, int, int]:
         nonlocal decoded_bytes, tokens
         if depth > PDF_MAX_FORM_DEPTH:
             raise ValueError("PDF Form XObject exceeds recursion limit")
         if not reserved:
             reserve()
         key, stream = _content_key(candidate, reader)
-        if key in seen:
-            raise ValueError("PDF content contains a cyclic or repeated stream")
-        seen.add(key)
-        remaining_bytes = PDF_MAX_AGGREGATE_DECODED_BYTES - decoded_bytes
-        if remaining_bytes <= 0:
-            raise ValueError("PDF content exceeds aggregate decoded-byte limit")
-        _preflight_amplifying_stream(stream, remaining_bytes)
-        previous_limits = (
-            filters.ZLIB_MAX_OUTPUT_LENGTH,
-            filters.RUN_LENGTH_MAX_OUTPUT_LENGTH,
-            filters.LZW_MAX_OUTPUT_LENGTH,
-        )
-        filters.ZLIB_MAX_OUTPUT_LENGTH = _effective_decoder_limit(
-            previous_limits[0], remaining_bytes
-        )
-        filters.RUN_LENGTH_MAX_OUTPUT_LENGTH = _effective_decoder_limit(
-            previous_limits[1], remaining_bytes
-        )
-        filters.LZW_MAX_OUTPUT_LENGTH = _effective_decoder_limit(
-            previous_limits[2], remaining_bytes
-        )
+        if key in ancestors:
+            raise ValueError("PDF content contains a cyclic stream")
+        cached = verified.get(key)
+        if cached is not None:
+            subtree_bytes, subtree_tokens, subtree_streams = cached
+            charge_expansion(subtree_bytes, subtree_tokens, subtree_streams - 1)
+            return subtree_bytes, subtree_tokens, subtree_streams
+        ancestors.add(key)
         try:
-            data = stream.get_data()
-        finally:
-            (
+            remaining_bytes = PDF_MAX_AGGREGATE_DECODED_BYTES - decoded_bytes
+            if remaining_bytes <= 0:
+                raise ValueError("PDF content exceeds aggregate decoded-byte limit")
+            _preflight_amplifying_stream(stream, remaining_bytes)
+            previous_limits = (
                 filters.ZLIB_MAX_OUTPUT_LENGTH,
                 filters.RUN_LENGTH_MAX_OUTPUT_LENGTH,
                 filters.LZW_MAX_OUTPUT_LENGTH,
-            ) = previous_limits
-        decoded_bytes += len(data)
-        if decoded_bytes > PDF_MAX_AGGREGATE_DECODED_BYTES:
-            raise ValueError("PDF content exceeds aggregate decoded-byte limit")
-        tokens += _token_count(data, PDF_MAX_CONTENT_TOKENS - tokens)
-        for form in _form_references(stream, reserve):
-            inspect(form, depth + 1, reserved=True)
+            )
+            filters.ZLIB_MAX_OUTPUT_LENGTH = _effective_decoder_limit(
+                previous_limits[0], remaining_bytes
+            )
+            filters.RUN_LENGTH_MAX_OUTPUT_LENGTH = _effective_decoder_limit(
+                previous_limits[1], remaining_bytes
+            )
+            filters.LZW_MAX_OUTPUT_LENGTH = _effective_decoder_limit(
+                previous_limits[2], remaining_bytes
+            )
+            try:
+                data = stream.get_data()
+            finally:
+                (
+                    filters.ZLIB_MAX_OUTPUT_LENGTH,
+                    filters.RUN_LENGTH_MAX_OUTPUT_LENGTH,
+                    filters.LZW_MAX_OUTPUT_LENGTH,
+                ) = previous_limits
+            own_bytes = len(data)
+            decoded_bytes += own_bytes
+            if decoded_bytes > PDF_MAX_AGGREGATE_DECODED_BYTES:
+                raise ValueError("PDF content exceeds aggregate decoded-byte limit")
+            own_tokens = _token_count(data, PDF_MAX_CONTENT_TOKENS - tokens)
+            tokens += own_tokens
+            subtree_bytes = own_bytes
+            subtree_tokens = own_tokens
+            subtree_streams = 1
+            for form_name, form in _form_references(stream, reserve):
+                child_bytes, child_tokens, child_streams = inspect(
+                    form, depth + 1, reserved=True
+                )
+                multiplier = _count_name_invocations(data, form_name)
+                if multiplier > 1:
+                    extra = multiplier - 1
+                    charge_expansion(
+                        child_bytes * extra,
+                        child_tokens * extra,
+                        child_streams * extra,
+                    )
+                subtree_bytes += child_bytes * multiplier
+                subtree_tokens += child_tokens * multiplier
+                subtree_streams += child_streams * multiplier
+            verified[key] = (subtree_bytes, subtree_tokens, subtree_streams)
+            return subtree_bytes, subtree_tokens, subtree_streams
+        finally:
+            ancestors.discard(key)
 
     for page_object in pages:
         if not isinstance(page_object, DictionaryObject):
@@ -430,7 +497,7 @@ def _preflight_page_content(reader: PdfReader, pages: Sequence[object]) -> None:
                 inspect(candidate, 0)
         elif contents is not None:
             inspect(contents, 0)
-        for form in _form_references(page_object, reserve):
+        for _form_name, form in _form_references(page_object, reserve):
             inspect(form, 1, reserved=True)
 
 

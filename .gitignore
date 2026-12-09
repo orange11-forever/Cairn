@@ -8,6 +8,7 @@ __pycache__/
 .ruff_cache/
 .pyright/
 apps/api/dist/
+/dist/
 
 # Web 构建产物：由 apps/web 的 pnpm build 生成，不进仓库
 apps/web/dist/
@@ -16,6 +17,7 @@ apps/web/dist/
 apps/web/screenshots/
 
 # 本地工具和私有设计文档
+.claude/
 .codex/
 AGENTS.md
 .superpowers/
