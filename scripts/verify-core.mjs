@@ -30,6 +30,43 @@ const STAGES = Object.freeze([
   "production",
 ]);
 
+const STAGE_MODES = Object.freeze({
+  all: STAGES,
+  integration: Object.freeze([
+    "migrate",
+    "object-store-bootstrap",
+    "minio",
+    "embedding-profile-bootstrap",
+    "api-integration",
+    "worker-integration",
+  ]),
+  e2e: Object.freeze([
+    "migrate",
+    "object-store-bootstrap",
+    "embedding-profile-bootstrap",
+    "seed",
+    "sdk",
+    "embedding",
+    "worker-preflight",
+    "api",
+    "worker",
+    "web-build",
+    "browser",
+    "production",
+  ]),
+});
+
+export function resolveCoreStages(mode = "all") {
+  const normalized = mode || "all";
+  const stages = STAGE_MODES[normalized];
+  if (stages === undefined) {
+    throw new Error(
+      `CAIRN_VERIFY_CORE_MODE must be one of ${Object.keys(STAGE_MODES).join(", ")}, received ${normalized}`,
+    );
+  }
+  return stages;
+}
+
 function readPort(environment, name, fallback) {
   const raw = environment[name] ?? String(fallback);
   const port = Number(raw);
@@ -458,6 +495,9 @@ export async function runCoreVerification(options = {}) {
   const config = resolveVerificationConfig(options.environment, {
     projectName: options.projectName,
   });
+  const stages = resolveCoreStages(
+    options.mode ?? config.environment.CAIRN_VERIFY_CORE_MODE ?? "all",
+  );
   const processManager = options.processManager ?? createProcessManager();
   const compose = options.compose ?? createCompose(config, processManager);
   const startCompose = options.startCompose ?? compose.start ?? (async (args) => ({
@@ -513,7 +553,7 @@ export async function runCoreVerification(options = {}) {
       exitCode = startupResult.signal === null ? (startupResult.code ?? 1) : 1;
     }
     if (exitCode === 0) {
-      for (const stage of STAGES) {
+      for (const stage of stages) {
         const stageResult = await Promise.race([
           run(stage, config),
           termination,

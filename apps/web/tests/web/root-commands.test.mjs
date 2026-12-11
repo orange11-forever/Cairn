@@ -40,6 +40,7 @@ const APPROVED_SCRIPTS = [
   "verify",
   "verify:api",
   "verify:core",
+  "verify:fast",
   "verify:web",
   "worker:once",
   "worker:preflight",
@@ -92,6 +93,10 @@ test("root commands are allowlisted and shell neutral", async () => {
   assert.equal(
     root.scripts.typecheck,
     "node scripts/run-tasks.mjs typecheck:sdk typecheck:web typecheck:api typecheck:worker typecheck:desktop",
+  );
+  assert.equal(
+    root.scripts["verify:fast"],
+    "node scripts/run-tasks.mjs test:sdk typecheck:sdk check:sdk typecheck:web lint:api typecheck:api lint:worker typecheck:worker lint:desktop typecheck:desktop build:api test:web test:api test:worker test:desktop",
   );
   assert.equal(
     root.scripts.verify,

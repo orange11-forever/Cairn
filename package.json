@@ -34,6 +34,7 @@
     "build:api": "node scripts/run-task.mjs build:api",
     "verify:web": "node scripts/run-task.mjs verify:web",
     "verify:core": "node scripts/run-task.mjs verify:core",
+    "verify:fast": "node scripts/run-tasks.mjs test:sdk typecheck:sdk check:sdk typecheck:web lint:api typecheck:api lint:worker typecheck:worker lint:desktop typecheck:desktop build:api test:web test:api test:worker test:desktop",
     "verify:api": "node scripts/run-tasks.mjs test:api lint:api typecheck:api",
     "test": "node scripts/run-tasks.mjs test:sdk test:web test:api test:worker test:desktop",
     "typecheck": "node scripts/run-tasks.mjs typecheck:sdk typecheck:web typecheck:api typecheck:worker typecheck:desktop",

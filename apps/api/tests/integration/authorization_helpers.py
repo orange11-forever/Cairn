@@ -5,17 +5,24 @@ from uuid import UUID, uuid4
 
 from cairn_api.app import create_app
 from cairn_api.auth.models import User
-from cairn_api.auth.security import hash_password
 from cairn_api.authorization.models import ResourceAclEntry
 from cairn_api.authorization.types import MembershipRole
 from cairn_api.db.session import Database
 from cairn_api.organizations.models import Membership, Organization
 from cairn_api.settings import Settings
 from fastapi.testclient import TestClient
+from pwdlib import PasswordHash
+from pwdlib.hashers.argon2 import Argon2Hasher
 from sqlalchemy import select
 
 APP_ORIGIN = "http://localhost:5500"
 TEST_PASSWORD = "authorization-test-password"
+# Precompute a valid low-cost Argon2id hash once for test-seeded actors so
+# /api/v1/login still runs real Argon2id verification without repeating
+# full-cost production hashing across hundreds of integration tests.
+_TEST_PASSWORD_HASH = PasswordHash(
+    (Argon2Hasher(time_cost=1, memory_cost=64, parallelism=1),)
+).hash(TEST_PASSWORD)
 
 
 @dataclass(frozen=True)
@@ -54,7 +61,7 @@ def seed_actor(
                 email=email,
                 normalized_email=email,
                 display_name=f"Test {role.value}",
-                password_hash=hash_password(TEST_PASSWORD),
+                password_hash=_TEST_PASSWORD_HASH,
             )
         )
         session.flush()
