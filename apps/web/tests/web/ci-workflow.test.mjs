@@ -37,7 +37,7 @@ const JOB_CONTRACTS = {
   web: {
     keys: ["name", "runs-on", "timeout-minutes", "env", "steps"],
     runsOn: "ubuntu-24.04",
-    env: { CI: "true" },
+    env: { CI: "true", CAIRN_VERIFY_SKIP_SDK: "1" },
     checkoutWith: { "persist-credentials": false },
   },
   python: {

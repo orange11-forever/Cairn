@@ -45,7 +45,7 @@ Linux 侧工作流使用固定的 `ubuntu-24.04` GitHub-hosted runner，轻量 W
    - 只要存在不匹配 `^(docs/.*|.*\.md|LICENSE|\.gitignore)$` 的变更，就启用 `core=true`；纯文档/Markdown/License/`.gitignore` PR 跳过重型 Docker + Chromium 的 `core` job，但仍完整运行 `static`、`web`（含文档与治理契约测试）和 `python`；
    - 只要存在匹配 `^(apps/desktop/|\.github/workflows/ci\.yml$)` 的变更，就启用 `windows=true`；
 2. `static`：并行执行 `test:sdk`、`typecheck:sdk`、`check:sdk`、`typecheck:web`、`lint:api`、`typecheck:api`、`lint:worker`、`typecheck:worker`、`lint:desktop`、`typecheck:desktop` 及 `build:api`；
-3. `web`：仅安装 pnpm 与 Node.js 依赖（不安装 Python 或 uv），执行 `pnpm test:web`（Node 契约与治理测试、Vitest React 组件测试）；
+3. `web`：仅安装 pnpm 与 Node.js 依赖（不安装 Python 或 uv），通过 `CAIRN_VERIFY_SKIP_SDK=1` 跳过已由 `static` 覆盖的 Python OpenAPI 漂移子测试，执行 `pnpm test:web`（Node 契约与治理测试、Vitest React 组件测试）；
 4. `python`：仅安装 Python 与 uv 依赖，通过 `python3 scripts/run-python-tests.py` 为每个套件分配隔离的临时 `cache_dir` 与 `--basetemp`，并行执行 API（`apps/api/tests`）、Worker（`apps/worker/tests`）、Desktop 非集成（`apps/desktop/tests -m "not integration"`）与 `scripts/tests` 四个单元测试套件；
 5. `core`：依赖 `changes`，仅在 `needs.changes.outputs.core == 'true'` 时执行；通过 `CAIRN_VERIFY_SKIP_SDK=1` 避免重复执行已由 `static` 覆盖的 `check:sdk`，安装 Playwright Chromium 后执行 `pnpm verify:core`（PostgreSQL 16 集成、复用同一验证 MinIO 容器的 MinIO 版本与对象冒烟、生产构建、Chromium 与认证代理验证）；
 6. `windows`（`Windows installer scripts`）：依赖 `changes`，仅在 `needs.changes.outputs.windows == 'true'` 时在 `windows-latest` 上直接运行 `apps/desktop/tests/windows_owned_files.ps1` 与 `apps/desktop/tests/windows_prerequisites.ps1`；

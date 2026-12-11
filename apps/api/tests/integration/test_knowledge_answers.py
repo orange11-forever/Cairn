@@ -19,7 +19,13 @@ from sqlalchemy import delete, select
 from sqlalchemy.exc import OperationalError
 
 from .authorization_helpers import seed_actor
-from .knowledge_helpers import MemoryObjectStore, knowledge_client, knowledge_settings, seed_project
+from .knowledge_helpers import (
+    MemoryObjectStore,
+    knowledge_client,
+    knowledge_settings,
+    pin_search_rate_limit_clock,
+    seed_project,
+)
 from .test_knowledge_search import SearchEmbedding, seed_search_resource
 
 
@@ -243,7 +249,9 @@ def test_answer_http_boundary_conceals_access_and_enforces_validation_session_an
 def test_answer_route_shares_search_rate_limit_and_retry_after(
     database: Database,
     test_database_url: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    pin_search_rate_limit_clock(monkeypatch)
     actor = seed_actor(database, MembershipRole.MEMBER)
     project_id = seed_project(database, actor, permission="read")
     seed_search_resource(
