@@ -2,11 +2,11 @@ import sys
 import threading
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack
+from typing import Any
 from unittest.mock import patch
 from uuid import UUID, uuid4
 
 import pytest
-from cairn_api.app import create_app
 from cairn_api.audit.models import AuditLog
 from cairn_api.auth.models import AuthSession
 from cairn_api.auth.schemas import IdentityContextResponse
@@ -58,9 +58,8 @@ def _assert_protected_headers(response: Response, request_id: str) -> None:
 
 
 @pytest.mark.integration
-def test_feishu_source_routes_are_registered() -> None:
-    schema = create_app().openapi()
-    paths = schema["paths"]
+def test_feishu_source_routes_are_registered(default_openapi_schema: dict[str, Any]) -> None:
+    paths = default_openapi_schema["paths"]
 
     assert "/api/v1/projects/{project_id}/knowledge/sources/feishu" in paths
     assert "/api/v1/projects/{project_id}/knowledge/sources" in paths

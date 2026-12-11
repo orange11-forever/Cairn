@@ -1,4 +1,5 @@
 import hashlib
+import logging
 import math
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
@@ -41,6 +42,7 @@ from cairn_worker.parsers.limits import PARSER_READ_CHUNK_BYTES, PARSER_SOURCE_M
 _SOURCE_SPOOL_BYTES = 8 * 1024 * 1024
 
 Now = Callable[[], datetime]
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -63,8 +65,6 @@ class _IndexTarget:
 
 
 def _failure(code: str) -> WorkerFailure:
-    if code == "upload_size_mismatch":
-        return WorkerFailure(code, "", retryable=False)
     return WorkerFailure.for_code(code, "")
 
 
@@ -116,7 +116,12 @@ def _active_profile(
         EmbeddingProfile.status == EmbeddingProfileStatus.ACTIVE,
     )
     if lock:
-        organization = organization.with_for_update()
+        # FOR KEY SHARE is compatible with the FK KEY SHARE locks acquired when
+        # concurrent workers flush chunk_embeddings; _lock_embedding_profiles()
+        # holds SHARE table lock to serialize profile mutations.
+        organization = organization.with_for_update(
+            read=True, key_share=True
+        ).execution_options(populate_existing=True)
     profile = session.scalar(organization)
     if profile is not None:
         return profile
@@ -125,7 +130,9 @@ def _active_profile(
         EmbeddingProfile.status == EmbeddingProfileStatus.ACTIVE,
     )
     if lock:
-        global_profile = global_profile.with_for_update()
+        global_profile = global_profile.with_for_update(
+            read=True, key_share=True
+        ).execution_options(populate_existing=True)
     return session.scalar(global_profile)
 
 
@@ -303,6 +310,56 @@ def _embedding_batches(
         yield offset, vectors
 
 
+def _chunks_match_drafts(
+    existing: Sequence[KnowledgeChunk],
+    drafts: Sequence[ChunkDraft],
+) -> bool:
+    return len(existing) == len(drafts) and all(
+        chunk.ordinal == draft.ordinal
+        and chunk.kind == draft.kind.value
+        and chunk.text == draft.text
+        and chunk.normalized_text == draft.normalized_text
+        and chunk.locator == draft.locator.model_dump(by_alias=True, mode="json")
+        for chunk, draft in zip(existing, drafts, strict=True)
+    )
+
+
+def _ensure_chunk_replacement_allowed(
+    session: Session,
+    *,
+    claim: ClaimedJob,
+    target: _IndexTarget,
+    drafts: Sequence[ChunkDraft],
+) -> None:
+    existing = list(
+        session.scalars(
+            select(KnowledgeChunk)
+            .where(
+                KnowledgeChunk.org_id == claim.org_id,
+                KnowledgeChunk.project_id == claim.project_id,
+                KnowledgeChunk.resource_id == target.resource.id,
+                KnowledgeChunk.resource_version_id == target.version.id,
+            )
+            .order_by(KnowledgeChunk.ordinal)
+        )
+    )
+    if _chunks_match_drafts(existing, drafts):
+        return
+    other_profile_embedding = session.scalar(
+        select(ChunkEmbedding.id)
+        .where(
+            ChunkEmbedding.org_id == claim.org_id,
+            ChunkEmbedding.project_id == claim.project_id,
+            ChunkEmbedding.resource_id == target.resource.id,
+            ChunkEmbedding.resource_version_id == target.version.id,
+            ChunkEmbedding.embedding_profile_id != target.profile.id,
+        )
+        .limit(1)
+    )
+    if other_profile_embedding is not None:
+        raise WorkerFailure("parser_failed", "", retryable=False)
+
+
 def _replace_chunks(
     session: Session,
     *,
@@ -323,15 +380,7 @@ def _replace_chunks(
             .with_for_update()
         )
     )
-    matching = len(existing) == len(drafts) and all(
-        chunk.ordinal == draft.ordinal
-        and chunk.kind == draft.kind.value
-        and chunk.text == draft.text
-        and chunk.normalized_text == draft.normalized_text
-        and chunk.locator == draft.locator.model_dump(by_alias=True, mode="json")
-        for chunk, draft in zip(existing, drafts, strict=True)
-    )
-    if matching:
+    if _chunks_match_drafts(existing, drafts):
         session.execute(
             delete(ChunkEmbedding).where(
                 ChunkEmbedding.org_id == claim.org_id,
@@ -390,11 +439,9 @@ def _persist_embedding_batches(
     claim: ClaimedJob,
     target: _IndexTarget,
     chunks: Sequence[KnowledgeChunk],
-    drafts: Sequence[ChunkDraft],
-    client: EmbeddingClient,
-    heartbeat: Any,
+    batches: Sequence[tuple[int, list[list[float]]]],
 ) -> None:
-    for offset, vectors in _embedding_batches(drafts, client, heartbeat):
+    for offset, vectors in batches:
         facts: list[ChunkEmbedding] = []
         batch_chunks = chunks[offset : offset + len(vectors)]
         for chunk, vector in zip(batch_chunks, vectors, strict=True):
@@ -492,21 +539,15 @@ def handle_index_resource_version(claim: ClaimedJob, context: IndexingContext) -
     ):
         raise _source_revoked_failure()
     drafts = _prepare_document(target.version, target.profile, context)
-    context.heartbeat.ensure_owned()
-    chunks = _replace_chunks(
+    _ensure_chunk_replacement_allowed(
         session,
         claim=claim,
         target=target,
         drafts=drafts,
     )
-    _persist_embedding_batches(
-        session,
-        claim=claim,
-        target=target,
-        chunks=chunks,
-        drafts=drafts,
-        client=context.embedding_client,
-        heartbeat=context.heartbeat,
+    context.heartbeat.ensure_owned()
+    embedding_batches = list(
+        _embedding_batches(drafts, context.embedding_client, context.heartbeat)
     )
     context.heartbeat.ensure_owned()
     _lock_embedding_profiles(session)
@@ -537,6 +578,19 @@ def handle_index_resource_version(claim: ClaimedJob, context: IndexingContext) -
             and int(current.source_version) > int(locked.version.source_version)
         ):
             raise _source_revoked_failure()
+    chunks = _replace_chunks(
+        session,
+        claim=claim,
+        target=locked,
+        drafts=drafts,
+    )
+    _persist_embedding_batches(
+        session=session,
+        claim=claim,
+        target=locked,
+        chunks=chunks,
+        batches=embedding_batches,
+    )
     context.heartbeat.ensure_owned()
     publication_time = context.now()
     for boundary in (locked.version.processing_started_at, locked.job.heartbeat_at):
@@ -548,6 +602,19 @@ def handle_index_resource_version(claim: ClaimedJob, context: IndexingContext) -
         target=locked,
         now=publication_time,
         chunk_count=len(drafts),
+    )
+    logger.info(
+        "Indexed resource version job_id=%s attempt_id=%s job_kind=%s chunk_count=%s",
+        claim.job_id,
+        claim.attempt_id,
+        claim.job_kind.value,
+        len(drafts),
+        extra={
+            "job_id": str(claim.job_id),
+            "attempt_id": str(claim.attempt_id),
+            "job_kind": claim.job_kind.value,
+            "chunk_count": len(drafts),
+        },
     )
 
 

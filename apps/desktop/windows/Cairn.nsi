@@ -234,6 +234,17 @@ marked_target:
 install_ready:
   !include "payload-check.nsh"
   Call EnsurePrerequisites
+  IfFileExists "$INSTDIR\.cairn-owned.ini" 0 skip_upgrade_cleanup
+  InitPluginsDir
+  SetOutPath "$PLUGINSDIR"
+  File "owned_files.ps1"
+  File "payload-manifest.json"
+  DetailPrint "正在清理有安装归属记录的旧程序文件和 Python 缓存；保留用户数据与额外文件。"
+  nsExec::ExecToLog '"$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\owned_files.ps1" -InstallDirectory "$INSTDIR" -ManifestPath "$PLUGINSDIR\payload-manifest.json"'
+  Pop $0
+  StrCmp $0 0 skip_upgrade_cleanup
+  !insertmacro Fail "旧程序文件或缓存清理失败，升级未完成。请查看安装详情，关闭占用文件的程序并检查目录权限后重试。项目数据保持不变。"
+skip_upgrade_cleanup:
   ClearErrors
   CreateDirectory "$INSTDIR"
   IfErrors install_failed

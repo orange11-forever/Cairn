@@ -2,7 +2,7 @@ services:
   postgres:
     image: pgvector/pgvector:0.8.2-pg16-trixie
     ports:
-      - "${CAIRN_POSTGRES_PORT:-5432}:5432"
+      - "127.0.0.1:${CAIRN_POSTGRES_PORT:-5432}:5432"
     environment:
       POSTGRES_DB: "${POSTGRES_DB:-cairn}"
       POSTGRES_USER: "${POSTGRES_USER:-cairn}"
@@ -28,8 +28,8 @@ services:
         CAIRN_BUILD_CA_CERT_BASE64: "${CAIRN_BUILD_CA_CERT_BASE64:-}"
     command: ["server", "/data", "--console-address", ":9001"]
     ports:
-      - "${CAIRN_MINIO_PORT:-9000}:9000"
-      - "${CAIRN_MINIO_CONSOLE_PORT:-9001}:9001"
+      - "127.0.0.1:${CAIRN_MINIO_PORT:-9000}:9000"
+      - "127.0.0.1:${CAIRN_MINIO_CONSOLE_PORT:-9001}:9001"
     environment:
       MINIO_ROOT_USER: "${CAIRN_OBJECT_STORE_ACCESS_KEY:-cairn-local}"
       MINIO_ROOT_PASSWORD: "${CAIRN_OBJECT_STORE_SECRET_KEY:-cairn-local-only-change-before-deploying}"

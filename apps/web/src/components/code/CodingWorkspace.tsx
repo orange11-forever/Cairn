@@ -5,7 +5,7 @@ import { fetchFileTree } from '../../api/workspace.ts';
 import { useSession } from '../../session/SessionContext.tsx';
 import { CodingPanel, type AgentComparison } from './CodingPanel.tsx';
 import { RepositoryEditorPanel } from './RepositoryEditorPanel.tsx';
-import { isDirty, useEditorSession } from './editorSession.ts';
+import { useEditorDirty } from './editorSession.ts';
 import { TerminalPanel } from './TerminalPanel.tsx';
 import { ResizeHandle } from '../ResizeHandle.tsx';
 
@@ -13,7 +13,7 @@ export function CodingWorkspace({ projectId, localPath, assistant, modelName, on
   projectId: string; localPath: string; assistant?: AssistantSettings; modelName?: string; onConnection: () => void;
 }) {
   const { session } = useSession();
-  const editors = useEditorSession(session!.signal, projectId);
+  const dirty = useEditorDirty(session!.signal, projectId);
   const [comparison, setComparison] = useState<AgentComparison | null>(null);
   const [finished, setFinished] = useState<string | null>(null);
   const workspace = useRef<HTMLDivElement>(null);
@@ -31,6 +31,6 @@ export function CodingWorkspace({ projectId, localPath, assistant, modelName, on
       <div className="code-terminal-pane" ref={terminal}><TerminalPanel projectId={projectId} localPath={localPath} workspaceId={tree.data?.workspaceId} /></div>
     </div>
     <ResizeHandle axis="x" direction={-1} className="code-agent-resizer" label="调整 Agent 面板宽度" pane={agent} min={240} max={() => (workspace.current?.clientWidth ?? 0) - 456} onResize={setAgentWidth} onReset={() => setAgentWidth(null)} />
-    <div className="code-agent-pane" ref={agent}><CodingPanel projectId={projectId} workspaceId={tree.data?.workspaceId} assistant={assistant} modelName={modelName} dirty={editors.tabs.some(isDirty)} onCompare={setComparison} onFinished={setFinished} /></div>
+    <div className="code-agent-pane" ref={agent}><CodingPanel projectId={projectId} workspaceId={tree.data?.workspaceId} assistant={assistant} modelName={modelName} dirty={dirty} onCompare={setComparison} onFinished={setFinished} /></div>
   </div>;
 }

@@ -17,6 +17,8 @@ from cairn_api.knowledge.models import (
     KnowledgeResourceVersion,
     ResourceVersionStatus,
 )
+from cairn_api.knowledge.source_models import KnowledgeSourceSync
+from cairn_api.projects.models import Project
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
@@ -36,6 +38,12 @@ class ClaimedJob:
     target_id: UUID
     lease_owner: str
     lease_expires_at: datetime
+
+
+def _clamp_at_least(value: datetime, floor: datetime | None) -> datetime:
+    if floor is None:
+        return value
+    return max(value, floor)
 
 
 def _running_attempt(session: Session, job_id: UUID) -> IngestionJobAttempt | None:
@@ -80,7 +88,7 @@ def _next_attempt(session: Session, *, job: IngestionJob, now: datetime) -> Inge
         session.add(queued)
         session.flush()
     queued.status = IngestionJobAttemptStatus.RUNNING
-    queued.started_at = now
+    queued.started_at = _clamp_at_least(now, queued.queued_at)
     return queued
 
 
@@ -169,14 +177,15 @@ def claim_next_job(
         expired_at = job.lease_expires_at
         if expired_owner is None or expired_at is None:
             raise RuntimeError("running ingestion job has incomplete lease state")
+        abandoned_completed_at = _clamp_at_least(now, abandoned.started_at)
         abandoned.status = IngestionJobAttemptStatus.FAILED
         abandoned.error_code = "lease_lost"
         abandoned.safe_detail = safe_detail_for("lease_lost")
-        abandoned.completed_at = now
+        abandoned.completed_at = abandoned_completed_at
         if job.attempt >= job.max_attempts:
             job.status = IngestionJobStatus.FAILED
             job.last_error_code = "ingestion_retry_exhausted"
-            job.completed_at = now
+            job.completed_at = abandoned_completed_at
             _clear_lease(job)
             target_details = _terminalize_target(
                 session,
@@ -325,11 +334,12 @@ def finish_job(session: Session, *, claim: ClaimedJob, now: datetime) -> None:
     if not _is_owned_running(job, attempt, claim, now=now):
         _raise_lease_lost()
     assert job is not None and attempt is not None
+    completed_at = _clamp_at_least(now, attempt.started_at)
     attempt.status = IngestionJobAttemptStatus.SUCCEEDED
-    attempt.completed_at = now
+    attempt.completed_at = completed_at
     job.status = IngestionJobStatus.COMPLETED
     job.last_error_code = None
-    job.completed_at = now
+    job.completed_at = completed_at
     _clear_lease(job)
     session.flush()
 
@@ -358,6 +368,23 @@ def _terminalize_target(
     now: datetime,
 ) -> dict[str, object]:
     if JobKind(job.job_kind) == JobKind.SYNC_FEISHU_SOURCE:
+        project = session.scalar(
+            select(Project)
+            .where(Project.id == job.project_id, Project.org_id == job.org_id)
+            .with_for_update()
+        )
+        if project is not None:
+            sync = session.scalar(
+                select(KnowledgeSourceSync)
+                .where(
+                    KnowledgeSourceSync.id == job.target_id,
+                    KnowledgeSourceSync.org_id == job.org_id,
+                    KnowledgeSourceSync.project_id == job.project_id,
+                )
+                .with_for_update()
+            )
+            if sync is not None and sync.failure_code is None:
+                sync.failure_code = job.last_error_code or error_code
         return {"sourceSyncId": str(job.target_id)}
     if JobKind(job.job_kind) == JobKind.EXPAND_ARCHIVE:
         item = session.scalar(
@@ -492,10 +519,11 @@ def fail_job(
     effective_detail = (
         safe_detail_for(effective_code) if terminal and failure.retryable else failure.safe_detail
     )
+    completed_at = _clamp_at_least(now, attempt.started_at)
     attempt.status = IngestionJobAttemptStatus.FAILED
     attempt.error_code = effective_code
     attempt.safe_detail = effective_detail
-    attempt.completed_at = now
+    attempt.completed_at = completed_at
     if not terminal:
         job.status = IngestionJobStatus.QUEUED
         job.next_attempt_at = _retry_at(now, retry_delay(job.attempt, failure))
@@ -507,7 +535,7 @@ def fail_job(
 
     job.status = IngestionJobStatus.FAILED
     job.last_error_code = effective_code
-    job.completed_at = now
+    job.completed_at = completed_at
     _clear_lease(job)
     target_details = _terminalize_target(
         session,

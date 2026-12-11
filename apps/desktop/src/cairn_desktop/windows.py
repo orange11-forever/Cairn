@@ -1,10 +1,14 @@
 """Windows lifetime containment for the supervisor and its database children."""
 
 import ctypes
+import sys
 from ctypes import wintypes
 
 
-def contain_process_tree():
+def contain_process_tree() -> object:
+    if sys.platform != "win32":
+        raise RuntimeError("Process tree containment requires Windows")
+
     class Limits(ctypes.Structure):
         _fields_ = [
             ("ProcessTime", ctypes.c_int64),

@@ -59,17 +59,10 @@ def main():
         programs.append(program)
         setup(args.baseline, program)
         boot(program, data)
-        setup(args.installer, program)
-        assert registration() == {"InstallLocation": str(program), "DisplayVersion": "0.1.1"}
-        for name, digest in current["sha256"].items():
-            assert hashlib.sha256((program / name).read_bytes()).hexdigest() == digest, name
-        boot(program, data)
-        caches = [file.relative_to(program) for file in program.rglob("*.pyc")]
-        assert caches, "Runtime must generate real program caches"
-        cache_counts.append(len(caches))
+        baseline_caches = [file.relative_to(program) for file in program.rglob("*.pyc")]
+        assert baseline_caches, "Baseline runtime must generate real program caches"
         obsolete = sorted(set(previous["files"]) - set(current["files"]))
         assert obsolete and all((program / name).is_file() for name in obsolete)
-        passed("original release upgraded with its real stale assets and runtime-generated caches present")
 
         extras = {
             "user-notes.txt": b"preserve user notes",
@@ -87,8 +80,44 @@ def main():
         junction = program / "extra-link"
         subprocess.run(["cmd.exe", "/d", "/c", "mklink", "/J", str(junction), str(outside)],
                        capture_output=True, check=True)
+
         data_before = tree_hash(data)
         held = kernel.CreateFileW(str(program / obsolete[0]), 0x80000000, 0, None, 3, 0x80, None)
+        assert held not in (None, ctypes.c_void_p(-1).value), ctypes.get_last_error()
+        setup(args.installer, program, success=False)
+        assert registration() == {"InstallLocation": str(program), "DisplayVersion": "0.1.0"}
+        assert (program / "Cairn.exe").is_file() and (program / ".cairn-owned.ini").is_file()
+        assert shortcut.exists() and tree_hash(data) == data_before
+        kernel.CloseHandle(held)
+        held = None
+        passed("locked obsolete file rejects upgrade without losing baseline program, registration, ownership or data")
+
+        setup(args.installer, program)
+        assert registration() == {"InstallLocation": str(program), "DisplayVersion": "0.1.1"}
+        for name, digest in current["sha256"].items():
+            assert hashlib.sha256((program / name).read_bytes()).hexdigest() == digest, name
+        for name in obsolete:
+            assert not (program / name).exists(), name
+        for name in baseline_caches:
+            assert not (program / name).exists(), str(name)
+        for name, content in extras.items():
+            assert (program / name).read_bytes() == content, name
+        assert junction.is_junction() and (outside / "keep.txt").read_bytes() == b"do not traverse this junction"
+        assert tree_hash(data) == data_before
+        passed("in-place upgrade removes obsolete owned assets and stale caches while preserving extra files, data and junctions")
+
+        boot(program, data)
+        extra_paths = {Path(name) for name in extras}
+        caches = [
+            file.relative_to(program)
+            for file in program.rglob("*.pyc")
+            if file.relative_to(program) not in extra_paths
+        ]
+        assert caches, "Runtime must generate real program caches"
+        cache_counts.append(len(caches))
+
+        data_before = tree_hash(data)
+        held = kernel.CreateFileW(str(program / caches[0]), 0x80000000, 0, None, 3, 0x80, None)
         assert held not in (None, ctypes.c_void_p(-1).value), ctypes.get_last_error()
         setup(program / "Uninstall.exe", success=False)
         assert registration() == {"InstallLocation": str(program), "DisplayVersion": "0.1.1"}
@@ -96,7 +125,7 @@ def main():
         assert shortcut.exists() and tree_hash(data) == data_before
         kernel.CloseHandle(held)
         held = None
-        passed("locked obsolete file rejects uninstall without losing current program, registration, ownership or data")
+        passed("locked owned cache rejects uninstall without losing current program, registration, ownership or data")
 
         setup(program / "Uninstall.exe")
         assert registration() is None and not shortcut.exists()

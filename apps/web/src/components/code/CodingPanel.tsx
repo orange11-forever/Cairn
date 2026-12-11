@@ -19,26 +19,15 @@ import {
   type CodingRun,
 } from "../../api/workspace.ts";
 import { projectPath } from "../../app/projectRoutes.ts";
+import { useDocumentVisible } from "../../hooks/useDocumentVisible.ts";
 import { useSession } from "../../session/SessionContext.tsx";
 import { AssistantAvatar } from "../knowledge/AssistantAvatar.tsx";
 import { ThinkingStones } from "../trail/ThinkingStones.tsx";
 import { CodingDeliveryPanel } from "./CodingDeliveryPanel.tsx";
 import { readCodingDispatch } from "./codingDispatch.ts";
+import { running, statuses } from "./codingMeta.ts";
 
-export const running = (run: Pick<CodingRun, "status">) =>
-  ["queued", "running", "awaiting_approval", "cancelling"].includes(run.status);
-
-export const statuses: Record<CodingRun["status"], string> = {
-  queued: "排队中",
-  blocked: "前置任务未成功",
-  running: "正在执行",
-  awaiting_approval: "等待命令确认",
-  cancelling: "正在停止",
-  cancelled: "已停止",
-  succeeded: "已完成 · 已确认检查退出码 0",
-  failed: "执行失败",
-  interrupted: "运行已中断",
-};
+export { running, statuses } from "./codingMeta.ts";
 
 export type AgentComparison = CodingChange & { label: string };
 
@@ -61,7 +50,7 @@ export function CodingPanel({
   onCompare,
   onFinished,
 }: Props) {
-  const { session } = useSession();
+  const { session, reportSessionError } = useSession();
   const client = useQueryClient();
   const [search] = useSearchParams();
   const location = useLocation();
@@ -88,14 +77,28 @@ export function CodingPanel({
   const observed = useRef<string | null>(null);
   const sending = useRef(false);
 
+  const visible = useDocumentVisible();
   const key = ["coding-runs", session!.generation, projectId];
   const runs = useQuery({
     queryKey: key,
     retry: false,
     gcTime: 0,
     queryFn: ({ signal }) => fetchCodingRuns(projectId, AbortSignal.any([signal, session!.signal])),
-    refetchInterval: query => (query.state.error ? false : 1000),
+    refetchInterval: visible
+      ? query => {
+          if (document.visibilityState === "hidden" || query.state.error) return false;
+          return (query.state.data?.items ?? []).some(running) ? 1000 : 10000;
+        }
+      : false,
   });
+  const wasVisible = useRef(visible);
+  useEffect(() => {
+    const becameVisible = visible && !wasVisible.current;
+    wasVisible.current = visible;
+    if (becameVisible && !runs.isError) {
+      void runs.refetch({ cancelRefetch: false });
+    }
+  }, [visible, runs.isError, runs.refetch]);
   const skills = useQuery({
     queryKey: ["coding-skills", session!.generation, projectId],
     retry: false,
@@ -160,6 +163,7 @@ export function CodingPanel({
       }
     } catch (failure) {
       if (!session!.signal.aborted) {
+        reportSessionError(failure, session!.signal);
         setError(failure instanceof Error ? failure.message : "执行请求失败，请刷新运行记录");
       }
     } finally {
@@ -187,6 +191,7 @@ export function CodingPanel({
       }
     } catch (failure) {
       if (!session!.signal.aborted) {
+        reportSessionError(failure, session!.signal);
         setError(failure instanceof Error ? failure.message : "切换 Agent 失败");
       }
     } finally {
@@ -262,7 +267,7 @@ export function CodingPanel({
           </select>
         </label>
         <span>{modelName ?? "尚未配置模型"}</span>
-        <Link to={`/projects/${projectId}/knowledge`}>配置 Agent 与模型</Link>
+        <Link to={projectPath(projectId, "agents")}>配置 Agent 与模型</Link>
       </div>
 
       {offered && (

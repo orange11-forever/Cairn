@@ -153,3 +153,67 @@ def test_official_deepseek_structured_answers_disable_default_thinking():
         answer_schema={},
     )
     assert "thinking" not in unrelated.body
+
+
+def test_anthropic_skips_thinking_blocks_and_requires_at_least_one_text_block() -> None:
+    payload = {
+        "stop_reason": "end_turn",
+        "content": [
+            {"type": "thinking", "thinking": "private chain of thought"},
+            {"type": "redacted_thinking", "data": "opaque"},
+            {"type": "text", "text": '{"status":"answered",'},
+            {"type": "text", "text": '"paragraphs":[]}'},
+        ],
+    }
+    assert extract_answer_text(protocol="anthropic", payload=payload) == (
+        '{"status":"answered","paragraphs":[]}'
+    )
+
+    for invalid in (
+        {"stop_reason": "end_turn", "content": [{"type": "thinking", "thinking": "only thinking"}]},
+        {"stop_reason": "end_turn", "content": [{"type": "redacted_thinking", "data": "only"}]},
+        {
+            "stop_reason": "end_turn",
+            "content": [{"type": "thinking", "thinking": "ok"}, {"type": "tool_use"}],
+        },
+    ):
+        with pytest.raises(AnswerProtocolError):
+            extract_answer_text(protocol="anthropic", payload=invalid)
+
+
+def test_openai_responses_concatenates_multiple_output_text_parts() -> None:
+    payload = {
+        "status": "completed",
+        "output": [
+            {"type": "reasoning"},
+            {
+                "type": "message",
+                "status": "completed",
+                "content": [
+                    {"type": "output_text", "text": '{"status":'},
+                    {"type": "output_text", "text": '"answered"}'},
+                ],
+            },
+        ],
+    }
+    assert extract_answer_text(protocol="openai-responses", payload=payload) == (
+        '{"status":"answered"}'
+    )
+
+    with pytest.raises(AnswerProtocolError):
+        extract_answer_text(
+            protocol="openai-responses",
+            payload={
+                "status": "completed",
+                "output": [
+                    {
+                        "type": "message",
+                        "status": "completed",
+                        "content": [
+                            {"type": "output_text", "text": "ok"},
+                            {"type": "refusal", "refusal": "no"},
+                        ],
+                    }
+                ],
+            },
+        )

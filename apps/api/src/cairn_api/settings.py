@@ -266,6 +266,10 @@ class Settings(BaseSettings):
     def validate_production_session_security(self) -> "Settings":
         if self.environment != "production":
             return self
+        if self.database_url.strip() == (
+            "postgresql+psycopg://cairn:cairn-local-only@127.0.0.1:5432/cairn"
+        ):
+            raise ValueError("production cannot use the example database URL")
         if self.app_url is None:
             raise ValueError("production requires APP_URL")
         if not self.session_cookie_secure:
@@ -322,14 +326,21 @@ class Settings(BaseSettings):
             raise ValueError("production cannot use the example object-store access key")
         if object_store_secret_key == "cairn-local-only-change-before-deploying":
             raise ValueError("production cannot use the example object-store secret key")
-        if not self.embedding_api_key.get_secret_value().strip():
+        embedding_api_key = self.embedding_api_key.get_secret_value().strip()
+        if not embedding_api_key:
             raise ValueError("production requires a nonblank Embedding API key")
+        if embedding_api_key == "local-fake-embedding-key":
+            raise ValueError("production cannot use the example Embedding API key")
         if len(search_audit_secret.encode("utf-8")) < 32:
             raise ValueError("production search audit secret must be at least 32 bytes")
         if search_audit_secret == (
             "local-development-search-audit-secret-change-before-deploying-32-bytes"
         ):
             raise ValueError("production cannot use the example search audit secret")
+        if search_audit_secret in {self.csrf_secret.strip(), self.auth_rate_limit_secret.strip()}:
+            raise ValueError(
+                "production search audit secret must differ from the CSRF and auth rate-limit secrets"
+            )
         return self
 
     @field_validator(

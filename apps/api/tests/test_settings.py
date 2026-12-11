@@ -4,6 +4,7 @@ from pydantic import SecretStr, ValidationError
 
 PRODUCTION_SETTINGS: dict[str, object] = {
     "environment": "production",
+    "database_url": "postgresql+psycopg://cairn:production-db-password@db.cairn.example:5432/cairn",
     "app_url": "https://cairn.example",
     "session_cookie_secure": True,
     "csrf_secret": "production-only-csrf-secret-with-at-least-32-bytes",
@@ -198,8 +199,10 @@ def test_knowledge_credentials_are_redacted_from_settings_representations() -> N
 @pytest.mark.parametrize(
     ("field_name", "example_value"),
     [
+        ("database_url", "postgresql+psycopg://cairn:cairn-local-only@127.0.0.1:5432/cairn"),
         ("object_store_access_key", "cairn-local"),
         ("object_store_secret_key", "cairn-local-only-change-before-deploying"),
+        ("embedding_api_key", "local-fake-embedding-key"),
         (
             "search_audit_secret",
             "local-development-search-audit-secret-change-before-deploying-32-bytes",
@@ -229,6 +232,7 @@ def test_production_rejects_blank_object_store_credentials(field_name: str, valu
             "object_store_secret_key",
             " cairn-local-only-change-before-deploying \n",
         ),
+        ("embedding_api_key", " \t local-fake-embedding-key \n"),
         (
             "search_audit_secret",
             " local-development-search-audit-secret-change-before-deploying-32-bytes ",
@@ -240,6 +244,15 @@ def test_production_rejects_padded_example_knowledge_secrets(
 ) -> None:
     with pytest.raises(ValidationError, match="example"):
         production_settings(**{field_name: example_value})
+
+
+@pytest.mark.parametrize("shared_field", ["csrf_secret", "auth_rate_limit_secret"])
+def test_production_rejects_reused_search_audit_secret(shared_field: str) -> None:
+    shared_secret = "production-shared-audit-secret-with-at-least-32-bytes"
+    with pytest.raises(ValidationError, match="search audit secret.*differ"):
+        production_settings(
+            **{shared_field: shared_secret, "search_audit_secret": shared_secret}
+        )
 
 
 @pytest.mark.parametrize("secret", ["", " \t ", "x", "x" * 31])

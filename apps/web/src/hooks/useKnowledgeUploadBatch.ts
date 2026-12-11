@@ -396,7 +396,7 @@ export function useKnowledgeUploadBatch({
   const active = useRef<ActiveOperation | null>(null);
   const onAccessUnavailableRef = useRef(onAccessUnavailable);
   const terminalRefresh = useRef<string | null>(null);
-  const deliveredBatchErrors = useRef(new WeakSet<ApiError>());
+  const deliveredBatchErrors = useRef(new WeakSet<object>());
   const resourceKey = useMemo(
     () => knowledgeKeys.resources(organizationId, projectId),
     [organizationId, projectId],
@@ -693,7 +693,7 @@ export function useKnowledgeUploadBatch({
       });
     }
     terminalRefresh.current = null;
-    deliveredBatchErrors.current = new WeakSet<ApiError>();
+    deliveredBatchErrors.current = new WeakSet<object>();
     baseDispatch({ type: "identity-clear" });
   }, [organizationId, projectId, queryClient, sessionSignal]);
 
@@ -735,9 +735,9 @@ export function useKnowledgeUploadBatch({
   useEffect(() => {
     const rawError = batchQuery.error;
     if (rawError === null) return;
+    if (typeof rawError === "object" && deliveredBatchErrors.current.has(rawError)) return;
+    if (typeof rawError === "object") deliveredBatchErrors.current.add(rawError);
     const error = safeError(rawError, "无法刷新上传状态，请重试");
-    if (error instanceof ApiError && deliveredBatchErrors.current.has(error)) return;
-    deliveredBatchErrors.current.add(error);
     baseDispatch({ type: "batch-error", error });
     if (isNotFound(error)) {
       const batchId = stateRef.current.batchId;

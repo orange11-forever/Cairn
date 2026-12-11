@@ -12,6 +12,8 @@ import httpx
 from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 
+from cairn_api.knowledge.media import ARCHIVE_MAX_BYTES
+
 if TYPE_CHECKING:
     from mypy_boto3_s3.client import S3Client
 
@@ -244,6 +246,9 @@ class Boto3ObjectStore:
             "config": Config(
                 signature_version="s3v4",
                 s3={"addressing_style": addressing_style},
+                connect_timeout=10,
+                read_timeout=30,
+                retries={"max_attempts": 2, "mode": "standard"},
             ),
         }
         self._client = client_factory("s3", endpoint_url=endpoint_url, **client_options)
@@ -314,6 +319,7 @@ class Boto3ObjectStore:
         except _CLIENT_FAILURES as error:
             _raise_store_error(error, missing_is_not_found=True)
 
+        size_bytes = int(response["ContentLength"])
         checksum_sha256: str | None = None
         provider_checksum = response.get("ChecksumSHA256")
         if isinstance(provider_checksum, str):
@@ -323,19 +329,33 @@ class Boto3ObjectStore:
                 checksum_bytes = b""
             if len(checksum_bytes) == 32:
                 checksum_sha256 = checksum_bytes.hex()
-        if checksum_sha256 is None:
+        if checksum_sha256 is None and size_bytes <= ARCHIVE_MAX_BYTES:
             checksum_sha256 = self._stream_checksum(object_key=object_key)
+            if checksum_sha256 is None:
+                size_bytes = max(size_bytes, ARCHIVE_MAX_BYTES + 1)
         content_type = response.get("ContentType")
         return ObjectStat(
-            size_bytes=int(response["ContentLength"]),
+            size_bytes=size_bytes,
             content_type=content_type if isinstance(content_type, str) else None,
             checksum_sha256=checksum_sha256,
         )
 
-    def _stream_checksum(self, *, object_key: str) -> str:
+    def _stream_checksum(
+        self, *, object_key: str, max_bytes: int | None = None
+    ) -> str | None:
+        bound = ARCHIVE_MAX_BYTES if max_bytes is None else max_bytes
         digest = hashlib.sha256()
+        total = 0
+        limit = bound + 1
         with self.open_object(object_key=object_key) as source:
-            while chunk := source.read(1024 * 1024):
+            while total < limit:
+                read_size = min(1024 * 1024, limit - total)
+                chunk = source.read(read_size)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > bound:
+                    return None
                 digest.update(chunk)
         return digest.hexdigest()
 

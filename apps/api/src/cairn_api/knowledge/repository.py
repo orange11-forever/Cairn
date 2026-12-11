@@ -478,12 +478,13 @@ def create_upload_session(
     return UploadRecord(upload=upload, item=item)
 
 
-def get_upload_for_update(
+def get_upload(
     session: Session,
     *,
     org_id: UUID,
     project_id: UUID,
     upload_id: UUID,
+    for_update: bool = False,
 ) -> UploadRecord | None:
     statement = (
         select(UploadSession, IngestionItem)
@@ -498,13 +499,30 @@ def get_upload_for_update(
             UploadSession.project_id == project_id,
             UploadSession.id == upload_id,
         )
-        .with_for_update()
     )
+    if for_update:
+        statement = statement.with_for_update().execution_options(populate_existing=True)
     row = session.execute(statement).one_or_none()
     if row is None:
         return None
     upload, item = row
     return UploadRecord(upload=upload, item=item)
+
+
+def get_upload_for_update(
+    session: Session,
+    *,
+    org_id: UUID,
+    project_id: UUID,
+    upload_id: UUID,
+) -> UploadRecord | None:
+    return get_upload(
+        session,
+        org_id=org_id,
+        project_id=project_id,
+        upload_id=upload_id,
+        for_update=True,
+    )
 
 
 def create_resource_with_version(
@@ -707,6 +725,7 @@ __all__ = [
     "get_chunk_context",
     "get_resource_observation",
     "get_resource_version_job_for_update",
+    "get_upload",
     "get_upload_for_update",
     "list_resources",
     "mark_item_failed",

@@ -255,7 +255,9 @@ class KnowledgeAssistantService(KnowledgeConversationService):
     @safe_knowledge_operation
     def preview(self, project_id: UUID, source: SkillImportSource) -> KnowledgeSkillPreview:
         with self._session.begin():
-            self._authorize(project_id)
+            identity = self._authorize(project_id)
+            if source.type == "github":
+                self._reserve_rate_limit(identity)
         preview = preview_skill(source)
         with self._session.begin():
             self._authorize(project_id)
@@ -291,10 +293,12 @@ class KnowledgeAssistantService(KnowledgeConversationService):
             ).encode()
         ).hexdigest()
         with self._session.begin():
-            self._authorize(project_id)
+            identity = self._authorize(project_id)
             replay = self._import_replay(project_id, payload.id, fingerprint)
             if replay is not None:
                 return replay, False
+            if payload.source.type == "github":
+                self._reserve_rate_limit(identity)
         preview = preview_skill(payload.source)
         if preview.digest != payload.expected_digest:
             raise ApiProblem(

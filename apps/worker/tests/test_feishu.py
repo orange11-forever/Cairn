@@ -412,8 +412,28 @@ def test_invalid_token_payloads_are_rejected(payload: object, stage: str) -> Non
     with pytest.raises(FeishuFailure) as raised:
         client.read_document("Doc123")
 
-    expected = "feishu_request_rejected" if cast(dict[str, object], payload).get("code") == 7 else "feishu_invalid_response"
+    expected = "feishu_auth_failed" if cast(dict[str, object], payload).get("code") == 7 else "feishu_invalid_response"
     assert (raised.value.code, raised.value.retryable, len(opener.requests)) == (expected, False, 1)
+
+
+@pytest.mark.parametrize("business_code", [10003, 99991663, 20001])
+def test_token_endpoint_nonzero_business_code_raises_feishu_auth_failed(
+    business_code: int,
+) -> None:
+    """Break caught: HTTP 200 token business failures must classify as feishu_auth_failed."""
+    client, opener, _factory = _client(
+        [_response({"code": business_code, "msg": "invalid app credentials"})]
+    )
+
+    with pytest.raises(FeishuFailure) as raised:
+        client.read_document("Doc123")
+
+    assert (raised.value.code, raised.value.retryable, len(opener.requests)) == (
+        "feishu_auth_failed",
+        False,
+        1,
+    )
+    _assert_safe_failure(raised.value, "invalid app credentials", "app-secret-canary")
 
 
 @pytest.mark.parametrize(

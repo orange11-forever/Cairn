@@ -356,3 +356,42 @@ def test_html_normalized_tag_bomb_is_rejected_before_dom_construction() -> None:
     assert caught.value.code == "parser_failed"
     assert caught.value.retryable is False
     assert peak < 64 * 1024 * 1024
+
+
+def test_html_parser_extracts_block_elements_inside_table_cells_and_excludes_hidden() -> None:
+    """Break caught: block elements inside <th>/<td> must not be silently dropped."""
+    html = b"""
+    <html><body>
+      <table>
+        <tr>
+          <th><p>Col</p></th>
+          <th><h3>Header</h3></th>
+        </tr>
+        <tr>
+          <td>
+            <p>Val</p>
+            <ul>
+              <li>Item 1</li>
+              <li>Item 2<ul><li>Nested</li></ul></li>
+            </ul>
+            <pre><code>run_step()</code></pre>
+            <p style="display:none">secret-display</p>
+            <div hidden><p>secret-hidden</p></div>
+            <script>secret_script()</script>
+            <style>.secret-css { color: red; }</style>
+          </td>
+          <td><div><p>Second</p></div></td>
+        </tr>
+      </table>
+    </body></html>
+    """
+
+    blocks = ParserRegistry().for_media_type("text/html").parse(BytesIO(html))
+
+    assert [(block.kind, block.text) for block in blocks] == [
+        (BlockKind.TABLE, "Col\tHeader\nVal\nItem 1\nItem 2\nNested\nrun_step()\tSecond"),
+    ]
+    assert [block.locator for block in blocks] == [HtmlLocator(headingPath=[], block=1)]
+    combined = "\n".join(block.text for block in blocks)
+    for forbidden in ("secret-display", "secret-hidden", "secret_script", "secret-css"):
+        assert forbidden not in combined

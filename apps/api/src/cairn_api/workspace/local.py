@@ -9,8 +9,9 @@ import subprocess
 import tempfile
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Generator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING
 from uuid import UUID
@@ -68,6 +69,7 @@ class DesktopWorkspace:
         self.devices = DeviceAuthorizations()
         self.coding: CodingRunner | None = None
         self.terminals: TerminalManager | None = None
+        self._binding_ops: set[tuple[UUID, UUID]] = set()
         self._values = WorkspaceFile()
         path = self.data / WORKSPACE_FILE
         if path.exists():
@@ -398,6 +400,36 @@ class DesktopWorkspace:
             ["-C", str(root), "rev-parse", "--verify", "--quiet", "HEAD"], allow_one=True
         )
 
+    def require_binding_idle(self, user_id: UUID, project_id: UUID) -> None:
+        with self.lock:
+            if (user_id, project_id) in self._binding_ops:
+                raise github_problem(
+                    "workspace_binding_in_progress",
+                    "正在更新项目仓库关联，请稍后再试",
+                    409,
+                )
+
+    @contextmanager
+    def binding_guard(self, user_id: UUID, project_id: UUID) -> Generator[None]:
+        key = (user_id, project_id)
+        with self.lock:
+            if key in self._binding_ops:
+                raise github_problem(
+                    "workspace_binding_in_progress",
+                    "正在更新项目仓库关联，请稍后再试",
+                    409,
+                )
+            if self.coding:
+                self.coding.require_idle(user_id, project_id)
+            if self.terminals:
+                self.terminals.require_idle(user_id, project_id)
+            self._binding_ops.add(key)
+        try:
+            yield
+        finally:
+            with self.lock:
+                self._binding_ops.discard(key)
+
     def _record(
         self, user_id: UUID, project_id: UUID, binding: RepositoryBinding
     ) -> RepositoryBinding:
@@ -414,10 +446,14 @@ class DesktopWorkspace:
         repository: GitHubRepository | None = None,
         account: GitHubAccount | None = None,
     ) -> RepositoryBinding:
+        path, branch = self.inspect(value)
+        if repository:
+            self.verify_remote(path, repository)
         with self.lock:
-            path, branch = self.inspect(value)
-            if repository:
-                self.verify_remote(path, repository)
+            if self.coding:
+                self.coding.require_idle(user_id, project_id)
+            if self.terminals:
+                self.terminals.require_idle(user_id, project_id)
             return self._record(
                 user_id,
                 project_id,
@@ -449,37 +485,36 @@ class DesktopWorkspace:
         token: str,
         account: GitHubAccount | None = None,
     ) -> RepositoryBinding:
-        with self.lock:
-            path = self._path(destination)
-            try:
-                path.mkdir()  # Atomic ownership; never clone into an existing directory.
-            except FileExistsError:
-                raise github_problem(
-                    "workspace_destination_exists",
-                    "目标目录已存在，请选择新的目录名；已有文件未修改",
-                    409,
-                ) from None
-            except OSError:
-                raise github_problem(
-                    "workspace_path_invalid", "无法创建目标目录，请检查父目录及写入权限", 422
-                ) from None
-            try:
-                self.run_git(
-                    [
-                        "clone",
-                        "--template=",
-                        "--no-recurse-submodules",
-                        "--",
-                        repository.url + ".git",
-                        str(path),
-                    ],
-                    token=token,
-                    timeout=180,
-                )
-                return self.bind_local(user_id, project_id, str(path), repository, account)
-            except ApiProblem as error:
-                raise github_problem(
-                    error.code,
-                    error.message + f"。目标目录已保留：{path}；项目关联未更新",
-                    error.status_code,
-                ) from None
+        path = self._path(destination)
+        try:
+            path.mkdir()  # Atomic ownership; never clone into an existing directory.
+        except FileExistsError:
+            raise github_problem(
+                "workspace_destination_exists",
+                "目标目录已存在，请选择新的目录名；已有文件未修改",
+                409,
+            ) from None
+        except OSError:
+            raise github_problem(
+                "workspace_path_invalid", "无法创建目标目录，请检查父目录及写入权限", 422
+            ) from None
+        try:
+            self.run_git(
+                [
+                    "clone",
+                    "--template=",
+                    "--no-recurse-submodules",
+                    "--",
+                    repository.url + ".git",
+                    str(path),
+                ],
+                token=token,
+                timeout=180,
+            )
+            return self.bind_local(user_id, project_id, str(path), repository, account)
+        except ApiProblem as error:
+            raise github_problem(
+                error.code,
+                error.message + f"。目标目录已保留：{path}；项目关联未更新",
+                error.status_code,
+            ) from None

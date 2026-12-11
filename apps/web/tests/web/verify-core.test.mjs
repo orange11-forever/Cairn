@@ -39,6 +39,59 @@ test("MinIO verification stage invokes the daemon-backed smoke", async () => {
   ]);
 });
 
+test("MinIO verification stage forwards live project and endpoint for container reuse", async () => {
+  const calls = [];
+  const config = resolveVerificationConfig(
+    { CAIRN_VERIFY_MINIO_PORT: "59012" },
+    { projectName: "cairn-verify-reuse-deadbeef" },
+  );
+  const runner = createStageRunner(config, {
+    run: async (command, args, options) => {
+      calls.push({ command, args, options });
+      return 0;
+    },
+  });
+
+  assert.equal(await runner("minio"), 0);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].command, process.execPath);
+  assert.deepEqual(calls[0].args, ["scripts/minio-smoke.mjs"]);
+  assert.equal(calls[0].options.env.CAIRN_MINIO_SMOKE_PROJECT, "cairn-verify-reuse-deadbeef");
+  assert.equal(calls[0].options.env.CAIRN_MINIO_SMOKE_ENDPOINT, "http://127.0.0.1:59012");
+});
+
+test("SDK verification stage skips check:sdk only when CAIRN_VERIFY_SKIP_SDK=1", async () => {
+  const defaultCalls = [];
+  const defaultRunner = createStageRunner(
+    resolveVerificationConfig({}, { projectName: "cairn-verify-sdk-default" }),
+    {
+      run: async (command, args, options) => {
+        defaultCalls.push({ command, args, options });
+        return 0;
+      },
+    },
+  );
+  assert.equal(await defaultRunner("sdk"), 0);
+  assert.equal(defaultCalls.length, 1);
+  assert.deepEqual(defaultCalls[0].args, ["scripts/run-task.mjs", "check:sdk"]);
+
+  const skippedCalls = [];
+  const skippedRunner = createStageRunner(
+    resolveVerificationConfig(
+      { CAIRN_VERIFY_SKIP_SDK: "1" },
+      { projectName: "cairn-verify-sdk-skip" },
+    ),
+    {
+      run: async (command, args, options) => {
+        skippedCalls.push({ command, args, options });
+        return 0;
+      },
+    },
+  );
+  assert.equal(await skippedRunner("sdk"), 0);
+  assert.deepEqual(skippedCalls, []);
+});
+
 test("verification project names use only the repository prefix and random hex", () => {
   const projectName = createVerificationProjectName({
     pid: 4321,

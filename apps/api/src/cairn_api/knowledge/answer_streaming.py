@@ -60,12 +60,14 @@ class ParagraphDecoder:
         self._cursor: int | None = None
         self._after_item = False
         self._ended = False
+        self._byte_count = 0
         self._json = json.JSONDecoder(object_pairs_hook=_unique_object)
 
     def feed(self, delta: str) -> None:
-        self.text += delta
-        if len(self.text.encode("utf-8")) > MAX_ANSWER_RESPONSE_BYTES:
+        self._byte_count += len(delta.encode("utf-8"))
+        if self._byte_count > MAX_ANSWER_RESPONSE_BYTES:
             raise AnswerProviderInvalidResponse()
+        self.text += delta
         if self._cursor is None:
             # Schema order is requested explicitly. Other valid key orders remain
             # accepted at completion, without risking a preview of unknown status.

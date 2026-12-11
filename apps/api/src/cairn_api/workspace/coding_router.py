@@ -5,7 +5,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, Request
 
 from cairn_api.auth.csrf import CSRF_REQUIRED_OPENAPI, require_mutation_csrf
-from cairn_api.auth.dependencies import CurrentIdentity, get_audit_context, get_request_settings
+from cairn_api.auth.dependencies import CurrentIdentity, get_request_settings
 from cairn_api.auth.service import AuthService
 from cairn_api.authorization.policy import AuthorizationPolicy
 from cairn_api.authorization.types import ProjectPermission
@@ -114,12 +114,11 @@ def start_run(project_id: UUID, payload: CodingStart, request: Request, identity
     session.commit()
     settings = get_request_settings(request)
     token = request.cookies.get(settings.session_cookie_name)
-    audit = get_audit_context(request)
     database = cast(Database, request.app.state.database)
 
     def authorize() -> None:
         with database.session_factory() as current:
-            restored = AuthService(current, settings).restore(session_token=token, audit=audit)
+            restored = AuthService(current, settings).restore(session_token=token, audit=None)
             AuthorizationPolicy(current).require_project(restored, project_id, ProjectPermission.WRITE)
             # Each task retains its own Agent/model/Skill snapshot. Selecting or
             # editing another profile affects subsequent tasks, not this worker.

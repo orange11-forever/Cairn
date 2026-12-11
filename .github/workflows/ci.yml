@@ -16,6 +16,59 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  changes:
+    name: Detect changed scopes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      CI: "true"
+    outputs:
+      core: ${{ steps.detect.outputs.core }}
+      windows: ${{ steps.detect.outputs.windows }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+
+      - name: Classify changed scopes
+        id: detect
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" != "pull_request" ]]; then
+            echo "core=true" >> "$GITHUB_OUTPUT"
+            echo "windows=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if ! git rev-parse --verify HEAD^1 >/dev/null 2>&1; then
+            echo "core=true" >> "$GITHUB_OUTPUT"
+            echo "windows=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          changed_files="$(git -c core.quotepath=false diff --name-only HEAD^1 HEAD)"
+          if [[ -z "$changed_files" ]]; then
+            echo "core=true" >> "$GITHUB_OUTPUT"
+            echo "windows=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          core=false
+          windows=false
+          while IFS= read -r path; do
+            [[ -z "$path" ]] && continue
+            if [[ ! "$path" =~ ^(docs/.*|.*\.md|LICENSE|\.gitignore)$ ]]; then
+              core=true
+            fi
+            if [[ "$path" =~ ^(apps/desktop/|\.github/workflows/ci\.yml$) ]]; then
+              windows=true
+            fi
+          done <<< "$changed_files"
+          echo "core=$core" >> "$GITHUB_OUTPUT"
+          echo "windows=$windows" >> "$GITHUB_OUTPUT"
+
   static:
     name: Static checks & build
     runs-on: ubuntu-24.04
@@ -59,7 +112,7 @@ jobs:
         run: uv sync --all-packages --all-groups --frozen
 
       - name: Run static checks and API build
-        run: node scripts/run-tasks.mjs test:sdk typecheck:sdk check:sdk typecheck:web lint:api typecheck:api lint:worker typecheck:worker build:api
+        run: node scripts/run-tasks.mjs test:sdk typecheck:sdk check:sdk typecheck:web lint:api typecheck:api lint:worker typecheck:worker lint:desktop typecheck:desktop build:api
 
   web:
     name: Web tests
@@ -67,6 +120,7 @@ jobs:
     timeout-minutes: 15
     env:
       CI: "true"
+      CAIRN_VERIFY_SKIP_SDK: "1"
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -86,22 +140,8 @@ jobs:
           cache: pnpm
           cache-dependency-path: pnpm-lock.yaml
 
-      - name: Set up Python
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
-        with:
-          python-version: "3.12"
-
-      - name: Set up uv
-        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
-        with:
-          enable-cache: true
-          cache-dependency-glob: uv.lock
-
       - name: Install Node.js dependencies
         run: pnpm install --frozen-lockfile
-
-      - name: Install Python dependencies
-        run: uv sync --all-packages --all-groups --frozen
 
       - name: Run web tests
         run: pnpm test:web
@@ -132,18 +172,19 @@ jobs:
       - name: Install Python dependencies
         run: uv sync --all-packages --all-groups --frozen
 
-      - name: Run API unit tests
-        run: uv run --package cairn-api pytest apps/api/tests -q
-
-      - name: Run Worker unit tests
-        run: uv run --package cairn-worker pytest apps/worker/tests -q
+      - name: Run Python unit tests in parallel
+        run: python3 scripts/run-python-tests.py
 
   core:
     name: Core integration & browser E2E
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    needs:
+      - changes
+    if: needs.changes.outputs.core == 'true'
     env:
       CI: "true"
+      CAIRN_VERIFY_SKIP_SDK: "1"
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -186,15 +227,92 @@ jobs:
       - name: Run core integration and browser verification
         run: pnpm verify:core
 
+  windows:
+    name: Windows installer scripts
+    runs-on: windows-latest
+    timeout-minutes: 10
+    needs:
+      - changes
+    if: needs.changes.outputs.windows == 'true'
+    env:
+      CI: "true"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Run Windows owned-files script tests
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File apps/desktop/tests/windows_owned_files.ps1
+
+      - name: Run Windows prerequisites script tests
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File apps/desktop/tests/windows_prerequisites.ps1
+
   verify:
     name: Full verification
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     needs:
+      - changes
       - static
       - web
       - python
       - core
+      - windows
+    if: always()
     steps:
       - name: Confirm full verification gate passed
-        run: echo "All verification jobs succeeded."
+        shell: bash
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          STATIC_RESULT: ${{ needs.static.result }}
+          WEB_RESULT: ${{ needs.web.result }}
+          PYTHON_RESULT: ${{ needs.python.result }}
+          CORE_RESULT: ${{ needs.core.result }}
+          WINDOWS_RESULT: ${{ needs.windows.result }}
+          CORE_REQUIRED: ${{ needs.changes.outputs.core }}
+          WINDOWS_REQUIRED: ${{ needs.changes.outputs.windows }}
+        run: |
+          set -euo pipefail
+          failed=0
+
+          check_required() {
+            local name="$1"
+            local result="$2"
+            if [[ "$result" != "success" ]]; then
+              echo "ERROR: required job '${name}' did not succeed (result=${result})." >&2
+              failed=1
+            fi
+          }
+
+          check_conditional() {
+            local name="$1"
+            local required="$2"
+            local result="$3"
+            if [[ "$required" == "true" ]]; then
+              if [[ "$result" != "success" ]]; then
+                echo "ERROR: conditional job '${name}' was required (output=true) but ended with result=${result}." >&2
+                failed=1
+              fi
+            elif [[ "$required" == "false" ]]; then
+              if [[ "$result" != "skipped" && "$result" != "success" ]]; then
+                echo "ERROR: conditional job '${name}' was not required (output=false) but ended with result=${result}." >&2
+                failed=1
+              fi
+            else
+              echo "ERROR: conditional job '${name}' received invalid scope output '${required}' (result=${result})." >&2
+              failed=1
+            fi
+          }
+
+          check_required "changes" "$CHANGES_RESULT"
+          check_required "static" "$STATIC_RESULT"
+          check_required "web" "$WEB_RESULT"
+          check_required "python" "$PYTHON_RESULT"
+          check_conditional "core" "$CORE_REQUIRED" "$CORE_RESULT"
+          check_conditional "windows" "$WINDOWS_REQUIRED" "$WINDOWS_RESULT"
+
+          if [[ "$failed" -ne 0 ]]; then
+            exit 1
+          fi
+          echo "All required verification jobs succeeded (core=${CORE_RESULT}, windows=${WINDOWS_RESULT})."

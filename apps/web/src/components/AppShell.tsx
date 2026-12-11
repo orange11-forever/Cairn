@@ -1,20 +1,29 @@
 import type { IdentityContext } from "../api/auth.ts";
 import type { ApiError } from "../api/errors.ts";
-import { Suspense } from "react";
+import { lazy, Suspense } from "react";
 import { Link, Outlet, useLocation } from "react-router-dom";
 
 import { projectIdFromPath, projectModuleFromPath, projectPath } from "../app/projectRoutes.ts";
+import { isDesktopHost } from "../lib/desktopHost.ts";
 import { useSession } from "../session/SessionContext.tsx";
 import { AccountMenu } from "./AccountMenu.tsx";
 import { BrandMark } from "./BrandMark.tsx";
-import { CodingOverview } from "./code/CodingOverview.tsx";
+import { ErrorBoundary } from "./ErrorBoundary.tsx";
 import { ProjectConversationsProvider } from "./knowledge/ProjectConversationsContext.tsx";
 import { MascotAssistant } from "./MascotAssistant.tsx";
 import { PrimaryNavigation } from "./PrimaryNavigation.tsx";
 import { ProjectSwitcher } from "./ProjectSwitcher.tsx";
-import { ProjectCommandPanel } from "./projects/ProjectCommandPanel.tsx";
 import { ThemeControl } from "./ThemeControl.tsx";
 import { ToastProvider } from "./toast/ToastContext.tsx";
+
+const CodingOverview = lazy(() =>
+  import("./code/CodingOverview.tsx").then((module) => ({ default: module.CodingOverview })),
+);
+const ProjectCommandPanel = lazy(() =>
+  import("./projects/ProjectCommandPanel.tsx").then((module) => ({
+    default: module.ProjectCommandPanel,
+  })),
+);
 
 const CREATE_ROLES = ["owner", "admin", "member"];
 
@@ -27,9 +36,11 @@ export function AppShell({ identity, onLogout, logoutError }: { identity: Identi
     <div className="app-layout">
       <PrimaryNavigation projectId={projectId} />
       <main className="workspace">
-        <Suspense fallback={<div className="route-loading" role="status" aria-live="polite"><span className="route-loading-bar" aria-hidden="true" />正在加载页面…</div>}>
-          <Outlet />
-        </Suspense>
+        <ErrorBoundary resetKey={pathname} scope="route">
+          <Suspense fallback={<div className="route-loading" role="status" aria-live="polite"><span className="route-loading-bar" aria-hidden="true" />正在加载页面…</div>}>
+            <Outlet />
+          </Suspense>
+        </ErrorBoundary>
       </main>
     </div>
   );
@@ -51,8 +62,16 @@ export function AppShell({ identity, onLogout, logoutError }: { identity: Identi
             />
           )}
           <div className="header-utilities">
-            <CodingOverview />
-            <MascotAssistant page={module ?? "tasks"}><ProjectCommandPanel projectId={projectId} /></MascotAssistant>
+            {session !== null && isDesktopHost() ? (
+              <Suspense fallback={null}>
+                <CodingOverview />
+              </Suspense>
+            ) : null}
+            <MascotAssistant page={module ?? "tasks"}>
+              <Suspense fallback={<p role="status">正在加载助手面板…</p>}>
+                <ProjectCommandPanel projectId={projectId} />
+              </Suspense>
+            </MascotAssistant>
             <AccountMenu appearance={<ThemeControl />} identity={identity} logoutError={logoutError} onLogout={onLogout} />
           </div>
         </header>

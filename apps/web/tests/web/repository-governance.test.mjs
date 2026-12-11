@@ -59,7 +59,11 @@ test("all package metadata declares ISC", async () => {
     assert.equal(manifest.license, "ISC", `${path} must declare ISC`);
   }
 
-  for (const path of ["pyproject.toml", "apps/api/pyproject.toml"]) {
+  for (const path of [
+    "pyproject.toml",
+    "apps/api/pyproject.toml",
+    "apps/worker/pyproject.toml",
+  ]) {
     const manifest = await readRepositoryFile(path);
     assert.match(manifest, /^license = "ISC"$/m, `${path} must declare ISC`);
   }
@@ -141,6 +145,10 @@ test("repository text and binary policies are cross-platform stable", async () =
 
 test("personal agent files and detailed plans remain private", async () => {
   const privatePathFamilies = [
+    {
+      privatePath: ".claude/",
+      representativePath: ".claude/repository-governance-private.md",
+    },
     {
       privatePath: ".codex/",
       representativePath: ".codex/repository-governance-private.md",

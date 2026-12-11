@@ -1,24 +1,28 @@
 import json
+import logging
 import os
 import re
 import signal
 import socket
 import sys
 from collections.abc import Callable, Generator, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from datetime import UTC, datetime, timedelta
+from http.client import HTTPException
 from threading import Event, Lock, Thread, current_thread, main_thread
 from types import FrameType
 from typing import Any, Protocol, Self
 from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
+from cairn_api.db.errors import DATABASE_UNAVAILABLE_ERRORS
 from cairn_api.db.metadata import load_model_metadata
 from cairn_api.db.session import Database
 from cairn_api.knowledge.models import EmbeddingProfile, EmbeddingProfileStatus, JobKind
 from cairn_api.knowledge.object_store import Boto3ObjectStore, ObjectStore
 from cairn_api.settings import Settings
 from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
 
 from cairn_worker.embedding import (
     OpenAIEmbeddingClient,
@@ -42,8 +46,32 @@ load_model_metadata()
 REQUIRED_JOB_KINDS = frozenset({JobKind.EXPAND_ARCHIVE, JobKind.INDEX_RESOURCE_VERSION})
 _WORKER_ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}\Z")
 _POLL_INTERVAL_SECONDS = 1.0
+_MAX_ERROR_BACKOFF_SECONDS = 30.0
+_TRANSIENT_DATABASE_ERRORS: tuple[type[Exception], ...] = (
+    *DATABASE_UNAVAILABLE_ERRORS,
+    SQLAlchemyError,
+)
+logger = logging.getLogger(__name__)
+_WORKER_LOG_HANDLER_MARKER = "_cairn_worker_handler"
 
 SessionFactory = Callable[[], Any]
+
+
+def configure_worker_logging(level: str) -> logging.Logger:
+    worker_logger = logging.getLogger("cairn_worker")
+    for existing in list(worker_logger.handlers):
+        if getattr(existing, _WORKER_LOG_HANDLER_MARKER, False):
+            worker_logger.removeHandler(existing)
+            existing.close()
+    handler = logging.StreamHandler(sys.stderr)
+    setattr(handler, _WORKER_LOG_HANDLER_MARKER, True)
+    handler.setFormatter(
+        logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s")
+    )
+    worker_logger.addHandler(handler)
+    worker_logger.setLevel(level)
+    worker_logger.disabled = False
+    return worker_logger
 
 
 class _RejectRedirects(HTTPRedirectHandler):
@@ -52,7 +80,11 @@ class _RejectRedirects(HTTPRedirectHandler):
 
 
 @contextmanager
-def _transaction(session_factory: SessionFactory) -> Generator[Any]:
+def _transaction(
+    session_factory: SessionFactory,
+    *,
+    claim: ClaimedJob | None = None,
+) -> Generator[Any]:
     session = session_factory()
     try:
         with session.begin():
@@ -64,7 +96,19 @@ def _transaction(session_factory: SessionFactory) -> Generator[Any]:
             try:
                 callback()
             except Exception as cleanup_error:  # noqa: BLE001 -- cleanup is best-effort.
-                del cleanup_error
+                logger.warning(
+                    "Rollback cleanup callback failed job_id=%s attempt_id=%s job_kind=%s error_type=%s",
+                    claim.job_id if claim is not None else "-",
+                    claim.attempt_id if claim is not None else "-",
+                    claim.job_kind.value if claim is not None else "-",
+                    type(cleanup_error).__name__,
+                    extra={
+                        "job_id": str(claim.job_id) if claim is not None else None,
+                        "attempt_id": str(claim.attempt_id) if claim is not None else None,
+                        "job_kind": claim.job_kind.value if claim is not None else None,
+                        "error_type": type(cleanup_error).__name__,
+                    },
+                )
         raise
     finally:
         close = getattr(session, "close", None)
@@ -147,7 +191,22 @@ class HeartbeatController:
                         worker_id=self._claim.lease_owner,
                         now=self._now(),
                     )
-            except Exception:  # noqa: BLE001 -- infrastructure failures must stop publication.
+            except Exception as error:  # noqa: BLE001 -- infrastructure failures must stop publication.
+                logger.warning(
+                    "Worker heartbeat renewal failed job_id=%s attempt_id=%s job_kind=%s error_code=%s error_type=%s",
+                    self._claim.job_id,
+                    self._claim.attempt_id,
+                    self._claim.job_kind.value,
+                    "database_unavailable",
+                    type(error).__name__,
+                    extra={
+                        "job_id": str(self._claim.job_id),
+                        "attempt_id": str(self._claim.attempt_id),
+                        "job_kind": self._claim.job_kind.value,
+                        "error_code": "database_unavailable",
+                        "error_type": type(error).__name__,
+                    },
+                )
                 self._set_failure(
                     WorkerFailure(
                         "database_unavailable",
@@ -157,6 +216,19 @@ class HeartbeatController:
                 )
                 return
             if not owned:
+                logger.warning(
+                    "Worker heartbeat lost lease job_id=%s attempt_id=%s job_kind=%s error_code=%s",
+                    self._claim.job_id,
+                    self._claim.attempt_id,
+                    self._claim.job_kind.value,
+                    "lease_lost",
+                    extra={
+                        "job_id": str(self._claim.job_id),
+                        "attempt_id": str(self._claim.attempt_id),
+                        "job_kind": self._claim.job_kind.value,
+                        "error_code": "lease_lost",
+                    },
+                )
                 self._set_failure(
                     WorkerFailure(
                         "lease_lost", "worker no longer owns the job lease", retryable=True
@@ -209,7 +281,7 @@ def run_once(
     try:
         with (
             heartbeat_factory(session_factory, claim, current_time) as heartbeat,
-            _transaction(session_factory) as session,
+            _transaction(session_factory, claim=claim) as session,
         ):
             handlers[claim.job_kind](session, claim, heartbeat)
             heartbeat.ensure_owned()
@@ -217,18 +289,33 @@ def run_once(
     except WorkerFailure as failure:
         if failure.code == "lease_lost":
             raise
-        with _transaction(session_factory) as session:
+        with _transaction(session_factory, claim=claim) as session:
             failed_at = current_time()
             changed = fail_job(session, claim=claim, failure=failure, now=failed_at)
             if changed and isinstance(failure, FeishuSyncFailure):
                 persist_feishu_failure(session, claim=claim, failure=failure, now=failed_at)
-    except Exception:  # noqa: BLE001 -- persist a bounded fact for unexpected handler failures.
+    except Exception as error:  # noqa: BLE001 -- persist a bounded fact for unexpected handler failures.
+        logger.error(
+            "Unexpected worker handler failure job_id=%s attempt_id=%s job_kind=%s error_code=%s error_type=%s",
+            claim.job_id,
+            claim.attempt_id,
+            claim.job_kind.value,
+            "parser_failed",
+            type(error).__name__,
+            extra={
+                "job_id": str(claim.job_id),
+                "attempt_id": str(claim.attempt_id),
+                "job_kind": claim.job_kind.value,
+                "error_code": "parser_failed",
+                "error_type": type(error).__name__,
+            },
+        )
         failure = WorkerFailure(
             "parser_failed",
             "unexpected worker handler failure",
             retryable=True,
         )
-        with _transaction(session_factory) as session:
+        with _transaction(session_factory, claim=claim) as session:
             fail_job(session, claim=claim, failure=failure, now=current_time())
     return True
 
@@ -242,14 +329,18 @@ def _validate_profile(profile: EmbeddingProfile, settings: Settings) -> None:
     if (
         profile.provider_key not in {"default", settings.embedding_provider_key}
         or profile.model != settings.embedding_model
+        or isinstance(profile.dimensions, bool)
         or profile.dimensions != settings.embedding_dimensions
         or profile.distance_metric != "cosine"
+        or isinstance(maximum, bool)
         or not isinstance(maximum, int)
         or maximum <= 0
+        or isinstance(overlap, bool)
         or not isinstance(overlap, int)
         or overlap < 0
         or overlap >= maximum
         or index.get("strategy") != "exact"
+        or isinstance(candidate_limit, bool)
         or not isinstance(candidate_limit, int)
         or candidate_limit <= 0
     ):
@@ -280,7 +371,11 @@ def check_embedding_ready(settings: Settings) -> None:
             body = load_embedding_response(response)
     except WorkerFailure:
         raise RuntimeError("embedding provider returned an invalid readiness response") from None
-    except (HTTPError, URLError, OSError, TimeoutError, ValueError, TypeError):
+    except HTTPError as error:
+        with suppress(Exception):
+            error.close()
+        raise RuntimeError("embedding provider is not ready") from None
+    except (HTTPException, URLError, OSError, TimeoutError, ValueError, TypeError):
         raise RuntimeError("embedding provider is not ready") from None
     try:
         parse_embedding_response(
@@ -367,9 +462,37 @@ class WorkerRuntime(Runtime):
                 previous_handlers[current_signal] = signal.signal(
                     current_signal, self._request_stop
                 )
+        consecutive_db_errors = 0
         try:
             while not self._stop.is_set():
-                if not self.run_once():
+                try:
+                    did_work = self.run_once()
+                except WorkerFailure as failure:
+                    if failure.code != "lease_lost":
+                        raise
+                    consecutive_db_errors = 0
+                    logger.warning(
+                        "Worker lost job lease; continuing poll loop",
+                        extra={"worker_id": self._worker_id, "error_code": failure.code},
+                    )
+                    self._stop.wait(_POLL_INTERVAL_SECONDS)
+                    continue
+                except _TRANSIENT_DATABASE_ERRORS as error:
+                    consecutive_db_errors += 1
+                    delay = min(
+                        _POLL_INTERVAL_SECONDS * (2 ** (consecutive_db_errors - 1)),
+                        _MAX_ERROR_BACKOFF_SECONDS,
+                    )
+                    logger.warning(
+                        "Transient worker database error (%s); backing off %.1fs",
+                        type(error).__name__,
+                        delay,
+                        extra={"worker_id": self._worker_id},
+                    )
+                    self._stop.wait(delay)
+                    continue
+                consecutive_db_errors = 0
+                if not did_work:
                     self._stop.wait(_POLL_INTERVAL_SECONDS)
         finally:
             for current_signal, previous in previous_handlers.items():
@@ -403,17 +526,20 @@ def build_runtime_handlers(
 
     configured = settings or Settings()
     handlers = dict(HANDLERS)
-    handlers.setdefault(
-        JobKind.INDEX_RESOURCE_VERSION,
-        build_index_handler(object_store, OpenAIEmbeddingClient.from_settings(configured)),
-    )
+    if JobKind.INDEX_RESOURCE_VERSION not in handlers:
+        handlers[JobKind.INDEX_RESOURCE_VERSION] = build_index_handler(
+            object_store, OpenAIEmbeddingClient.from_settings(configured)
+        )
     handlers.setdefault(
         JobKind.SYNC_FEISHU_SOURCE,
         build_feishu_sync_handler(object_store=object_store),
     )
-    handlers[JobKind.EXPAND_ARCHIVE] = build_archive_handler(
-        object_store=object_store,
-        session_factory=session_factory,
+    handlers.setdefault(
+        JobKind.EXPAND_ARCHIVE,
+        build_archive_handler(
+            object_store=object_store,
+            session_factory=session_factory,
+        ),
     )
     ensure_complete_handlers(handlers)
     return handlers
@@ -421,6 +547,7 @@ def build_runtime_handlers(
 
 def build_runtime() -> WorkerRuntime:
     settings = Settings()
+    configure_worker_logging(settings.log_level)
     database = Database(settings.database_url)
     try:
         object_store = Boto3ObjectStore.from_settings(settings)
@@ -450,13 +577,21 @@ def main(argv: list[str] | None = None, *, runtime: Runtime | None = None) -> in
     current_runtime = runtime
     try:
         current_runtime = current_runtime or build_runtime()
+        runtime_settings = getattr(current_runtime, "_settings", None)
+        if isinstance(runtime_settings, Settings):
+            configure_worker_logging(runtime_settings.log_level)
         current_runtime.preflight()
         if arguments == ["serve"]:
             current_runtime.serve()
         elif arguments == ["--once"]:
             current_runtime.run_once()
         return 0
-    except Exception:  # noqa: BLE001 -- CLI converts configuration/infrastructure failure to exit 1.
+    except Exception as error:  # noqa: BLE001 -- CLI converts configuration/infrastructure failure to exit 1.
+        logger.error(
+            "Worker startup failed error_type=%s",
+            type(error).__name__,
+            extra={"error_type": type(error).__name__},
+        )
         print("worker startup failed", file=sys.stderr)
         return 1
     finally:
@@ -473,6 +608,7 @@ __all__ = [
     "build_runtime",
     "build_runtime_handlers",
     "check_embedding_ready",
+    "configure_worker_logging",
     "ensure_complete_handlers",
     "main",
     "register_handler",

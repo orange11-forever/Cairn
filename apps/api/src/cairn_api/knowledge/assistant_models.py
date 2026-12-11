@@ -37,6 +37,14 @@ class KnowledgeAssistantSettings(Base):
             unique=True,
             postgresql_where=text("is_active"),
         ),
+        Index(
+            "ix_knowledge_assistant_settings_scope",
+            "org_id",
+            "project_id",
+            "owner_id",
+            "created_at",
+            "id",
+        ),
         CheckConstraint("revision > 0", name="revision_positive"),
         CheckConstraint("char_length(name) BETWEEN 1 AND 60", name="name_length"),
         CheckConstraint("avatar_data_url IS NULL OR char_length(avatar_data_url) <= 90000", name="avatar_length"),
@@ -72,6 +80,14 @@ class KnowledgeImportedSkill(Base):
             ondelete="CASCADE",
         ),
         CheckConstraint("jsonb_typeof(preview) = 'object'", name="preview_object"),
+        Index(
+            "ix_knowledge_imported_skills_scope",
+            "org_id",
+            "project_id",
+            "owner_id",
+            "created_at",
+            "id",
+        ),
     )
     id: Mapped[UUID] = mapped_column(PostgreSQLUUID(as_uuid=True), primary_key=True)
     org_id: Mapped[UUID] = mapped_column(PostgreSQLUUID(as_uuid=True))

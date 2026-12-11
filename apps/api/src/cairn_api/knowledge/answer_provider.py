@@ -179,6 +179,15 @@ CONVERSATION_SYSTEM_PROMPT = (
 )
 
 
+def provider_supports_streaming(provider: object | None) -> bool:
+    if provider is None:
+        return False
+    flag = getattr(provider, "supports_streaming", None)
+    if isinstance(flag, bool):
+        return flag
+    return callable(getattr(provider, "generate_stream", None))
+
+
 class OpenAIAnswerProvider:
     def __init__(
         self,
@@ -210,6 +219,10 @@ class OpenAIAnswerProvider:
             timeout=httpx.Timeout(timeout_seconds), follow_redirects=False, trust_env=False
         )
         self._owns_client = client is None
+
+    @property
+    def supports_streaming(self) -> bool:
+        return self._protocol == "openai-responses"
 
     def coding_step(
         self, *, context: dict[str, object], check_cancelled: Callable[[], None],
@@ -632,4 +645,5 @@ __all__ = [
     "OpenAIAnswerProvider",
     "ProviderAnswer",
     "ProviderParagraph",
+    "provider_supports_streaming",
 ]

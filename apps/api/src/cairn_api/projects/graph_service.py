@@ -1,7 +1,7 @@
 from datetime import UTC, datetime
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import select, text
 
 from cairn_api.auth.schemas import IdentityContextResponse
 from cairn_api.authorization.types import ProjectPermission
@@ -25,10 +25,13 @@ class ProjectGraphService(ProjectService):
     def read(
         self, *, identity: IdentityContextResponse, project_id: UUID
     ) -> ProjectTaskGraphResponse:
-        # Every project/task/structure/dependency mutation uses this same lock
-        # order. Keep the read complete and consistent, including ACL rechecks.
+        # Read a consistent snapshot across project, tasks, dependencies, stages and
+        # milestones without acquiring row locks that block concurrent mutations.
         with self._session.begin():
-            project = self._locked_read_project(identity, project_id)
+            self._session.execute(
+                text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            )
+            project = self._read_project(identity, project_id)
             tasks, edges = self._tasks_and_dependencies(identity, project_id)
             org_id = identity.organization.id
             stages = list(
@@ -62,13 +65,10 @@ class ProjectGraphService(ProjectService):
                 milestones=[GraphMilestone.model_validate(row) for row in milestones],
             )
 
-    def _locked_read_project(self, identity: IdentityContextResponse, project_id: UUID) -> Project:
-        self._lock_organization(identity)
-        project = self._policy.require_project(
-            identity, project_id, ProjectPermission.READ, for_update=True
+    def _read_project(self, identity: IdentityContextResponse, project_id: UUID) -> Project:
+        return self._policy.require_project(
+            identity, project_id, ProjectPermission.READ, verify_live_actor=True
         )
-        self._require_active_actor(identity)
-        return project
 
     def _tasks_and_dependencies(
         self, identity: IdentityContextResponse, project_id: UUID

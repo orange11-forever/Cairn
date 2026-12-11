@@ -67,3 +67,32 @@ test("navigation aborts registration and ignores a late response", async () => {
   await act(async () => resolve(json(created, 201)));
   expect(screen.queryByRole("heading", { name: "注册成功" })).not.toBeInTheDocument();
 });
+
+test("email and password validation errors bind to their own inputs", async () => {
+  vi.stubGlobal("fetch", vi.fn(async () => json({ enabled: true })));
+  render(<MemoryRouter><RegistrationForm /></MemoryRouter>);
+  await screen.findByRole("button", { name: "创建账号" });
+
+  const emailInput = screen.getByLabelText("邮箱");
+  const passwordInput = screen.getByLabelText("密码");
+  await userEvent.type(emailInput, "not-an-email");
+  await userEvent.type(passwordInput, "valid-password-2026");
+  await userEvent.click(screen.getByRole("button", { name: "创建账号" }));
+
+  expect(emailInput).toHaveAttribute("aria-invalid", "true");
+  expect(emailInput).toHaveAttribute("aria-describedby", "register-email-error");
+  expect(passwordInput).not.toHaveAttribute("aria-invalid");
+  expect(document.getElementById("register-email-error")).toHaveAttribute("role", "alert");
+  expect(document.getElementById("register-password-error")).toBeNull();
+
+  await userEvent.clear(emailInput);
+  await userEvent.type(emailInput, "ok@example.com");
+  await userEvent.clear(passwordInput);
+  await userEvent.type(passwordInput, "short");
+  await userEvent.click(screen.getByRole("button", { name: "创建账号" }));
+
+  expect(emailInput).not.toHaveAttribute("aria-invalid");
+  expect(passwordInput).toHaveAttribute("aria-invalid", "true");
+  expect(passwordInput).toHaveAttribute("aria-describedby", "register-password-hint register-password-error");
+  expect(document.getElementById("register-password-error")).toHaveTextContent("密码至少 12 位");
+});

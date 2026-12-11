@@ -1,6 +1,7 @@
 import logging
 import threading
 import time
+from collections import deque
 from collections.abc import Callable
 from typing import Literal
 from uuid import UUID, uuid4
@@ -14,6 +15,7 @@ from cairn_api.workspace.schemas import WorkspaceModel
 from cairn_api.workspace.terminal_process import TerminalProcess
 
 logger = logging.getLogger(__name__)
+OUTPUT_BUFFER_CHARS = 262_144
 
 
 class TerminalSize(WorkspaceModel):
@@ -65,22 +67,61 @@ class TerminalSession:
         self.status: Literal['running', 'exited', 'stopped', 'failed'] = 'running'
         self.error: str | None = None
         self.exit_code: int | None = None
-        self.output = ''
+        self._chunks: deque[str] = deque()
+        self._buffered_chars = 0
         self.offset = 0
         self.thread = threading.Thread(target=self.run, daemon=True, name=f'terminal-{self.id}')
         self.thread.start()
 
     def append(self, text: str) -> None:
+        if not text:
+            return
         with self.lock:
-            self.output = (self.output + text)[-262144:]
             self.offset += len(text)
+            if len(text) >= OUTPUT_BUFFER_CHARS:
+                self._chunks.clear()
+                trimmed = text[-OUTPUT_BUFFER_CHARS:]
+                self._chunks.append(trimmed)
+                self._buffered_chars = len(trimmed)
+                return
+            self._chunks.append(text)
+            self._buffered_chars += len(text)
+            overflow = self._buffered_chars - OUTPUT_BUFFER_CHARS
+            while overflow > 0 and self._chunks:
+                head = self._chunks[0]
+                if len(head) <= overflow:
+                    self._chunks.popleft()
+                    self._buffered_chars -= len(head)
+                    overflow -= len(head)
+                else:
+                    self._chunks[0] = head[overflow:]
+                    self._buffered_chars -= overflow
+                    overflow = 0
 
     def snapshot(self, after: int) -> TerminalSnapshot:
         with self.lock:
-            start = max(self.offset - len(self.output), min(after, self.offset))
+            window_start = self.offset - self._buffered_chars
+            start = max(window_start, min(after, self.offset))
+            if start >= self.offset:
+                output = ''
+            else:
+                skip = start - window_start
+                if skip == 0:
+                    output = ''.join(self._chunks)
+                else:
+                    parts: list[str] = []
+                    for chunk in self._chunks:
+                        if skip >= len(chunk):
+                            skip -= len(chunk)
+                        elif skip > 0:
+                            parts.append(chunk[skip:])
+                            skip = 0
+                        else:
+                            parts.append(chunk)
+                    output = ''.join(parts)
             return TerminalSnapshot(id=self.id, local_path=self.local_path, shell=self.process.shell,
                 status=self.status, exit_code=self.exit_code, error=self.error,
-                output=self.output[start - (self.offset - len(self.output)):],
+                output=output,
                 start_offset=start, next_offset=self.offset)
 
     def require_running(self) -> None:
@@ -92,16 +133,22 @@ class TerminalSession:
         self.authorize()
         try:
             with self.input_lock:
+                self.require_running()
                 self.process.write(data, self.stopping)
+        except ApiProblem:
+            raise
         except Exception as error:
             if not self.stopping.is_set():
                 self.fail(error)
             raise problem('terminal_input_failed', '终端输入失败，会话已停止；请查看终端错误') from error
 
     def resize(self, cols: int, rows: int) -> None:
-        self.require_running()
         try:
-            self.process.resize(cols, rows)
+            with self.input_lock:
+                self.require_running()
+                self.process.resize(cols, rows)
+        except ApiProblem:
+            raise
         except Exception as error:
             self.fail(error)
             raise problem('terminal_resize_failed', '无法调整终端尺寸，会话已停止') from error

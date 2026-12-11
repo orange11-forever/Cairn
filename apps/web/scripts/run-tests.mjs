@@ -27,7 +27,5 @@ function run(command, args) {
 }
 
 const unitExit = await run(process.execPath, ["scripts/run-unit-tests.mjs"]);
-if (unitExit !== 0) process.exit(unitExit);
-
 const reactExit = await run(PNPM, ["exec", "vitest", "run"]);
-process.exitCode = reactExit;
+process.exitCode = unitExit !== 0 ? unitExit : reactExit;

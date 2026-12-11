@@ -96,6 +96,7 @@ def test_cleanup_runs_bounded_batches_in_stable_order() -> None:
             _FakeSession([[]]),
             _FakeSession([[]]),
             _FakeSession([[]]),
+            _FakeSession([[]]),
         ]
     )
     clock = MagicMock(return_value=datetime(2026, 8, 5, tzinfo=UTC))
@@ -128,6 +129,7 @@ def test_rate_limit_cleanup_locks_and_deletes_each_batch_atomically() -> None:
             _FakeSession([[]]),
             _FakeSession([[]]),
             _FakeSession([[]]),
+            _FakeSession([[]]),
         ]
     )
 
@@ -154,6 +156,7 @@ def test_session_cleanup_locks_and_deletes_each_batch_atomically() -> None:
         [
             session_cleanup,
             rate_limit_cleanup,
+            _FakeSession([[]]),
             _FakeSession([[]]),
             _FakeSession([[]]),
             _FakeSession([[]]),
@@ -195,3 +198,75 @@ def test_cleanup_command_returns_nonzero_without_success_output(
     assert captured.out == ""
     assert "auth-cleanup failed" in captured.err
     database.dispose.assert_called_once_with()
+
+
+def test_search_rate_limit_cleanup_locks_and_deletes_expired_buckets_atomically() -> None:
+    search_cleanup = _FakeSession([[uuid4(), uuid4()]])
+    factory = _FakeFactory(
+        [
+            _FakeSession([[]]),
+            _FakeSession([[]]),
+            _FakeSession([[]]),
+            _FakeSession([[]]),
+            _FakeSession([[]]),
+            search_cleanup,
+        ]
+    )
+
+    result = cleanup_auth_state(
+        cast(sessionmaker[Session], factory),
+        now=lambda: datetime(2026, 8, 5, tzinfo=UTC),
+        batch_size=1000,
+    )
+
+    assert result == CleanupCounts(search_rate_limits_deleted=2)
+    assert len(search_cleanup.statements) == 1
+    statement = search_cleanup.statements[0]
+    sql = str(statement.compile(dialect=postgresql.dialect()))  # type: ignore[attr-defined]
+    assert "DELETE FROM search_rate_limit_buckets" in sql
+    assert "window_expires_at <" in sql
+    assert "FOR UPDATE" in sql
+    assert "SKIP LOCKED" in sql
+    assert "RETURNING" in sql
+
+
+def test_rate_limit_cleanup_evaluates_email_and_ip_windows_separately(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from datetime import timedelta
+
+    from cairn_api.auth.rate_limit import RateLimitPolicy
+
+    real_policy = RateLimitPolicy
+
+    def custom_policy(bucket_type: str) -> RateLimitPolicy:
+        if bucket_type == "ip":
+            return real_policy("ip", window=timedelta(minutes=45))
+        return real_policy("email", window=timedelta(minutes=15))
+
+    monkeypatch.setattr(auth_cleanup, "RateLimitPolicy", custom_policy)
+    rate_limit_cleanup = _FakeSession([[]])
+    factory = _FakeFactory(
+        [
+            _FakeSession([[]]),
+            rate_limit_cleanup,
+            _FakeSession([[]]),
+            _FakeSession([[]]),
+            _FakeSession([[]]),
+            _FakeSession([[]]),
+        ]
+    )
+    now = datetime(2026, 8, 5, 12, 0, tzinfo=UTC)
+    cleanup_auth_state(cast(sessionmaker[Session], factory), now=lambda: now, batch_size=1000)
+
+    from sqlalchemy.engine import Compiled
+
+    compiled = cast(
+        Compiled,
+        rate_limit_cleanup.statements[0].compile(dialect=postgresql.dialect()),  # type: ignore[attr-defined]
+    )
+    sql = str(compiled)
+    params = cast(dict[str, object], compiled.params or {})
+    assert "auth_rate_limits.bucket_type =" in sql
+    assert (now - timedelta(minutes=15)) in params.values()
+    assert (now - timedelta(minutes=45)) in params.values()

@@ -159,3 +159,136 @@ def test_permission_revoked_after_search_is_reported_as_knowledge_change(
             identity=_identity(), project_id=uuid4(), question="什么时候交付？", audit=AUDIT
         )
     assert (raised.value.status_code, raised.value.code) == (409, "knowledge_changed")
+
+
+@pytest.mark.parametrize("protocol", ["openai-compatible", "anthropic", "gemini"])
+def test_streaming_fails_fast_before_search_for_non_responses_provider(protocol: str) -> None:
+    import httpx
+    from cairn_api.knowledge.answer_provider import OpenAIAnswerProvider
+
+    session = MagicMock(spec=Session)
+    search = Mock()
+    provider = OpenAIAnswerProvider(
+        base_url="https://provider.example/v1",
+        api_key="test-key",
+        model="test-model",
+        timeout_seconds=5,
+        protocol=protocol,  # pyright: ignore[reportArgumentType]
+        client=httpx.Client(transport=httpx.MockTransport(lambda _req: httpx.Response(500))),
+    )
+    assert provider.supports_streaming is False
+    service = KnowledgeAnswerService(
+        session, search, provider, policy=MagicMock(spec=AuthorizationPolicy), audit_secret=b"a" * 32
+    )
+
+    with pytest.raises(ApiProblem) as raised:
+        service.answer(
+            identity=_identity(),
+            project_id=uuid4(),
+            question="什么时候交付？",
+            audit=AUDIT,
+            on_paragraph=lambda _p: None,
+        )
+
+    assert (raised.value.status_code, raised.value.code) == (503, "answer_unavailable")
+    search.search.assert_not_called()
+
+
+def test_conversation_append_stream_fails_fast_before_answer_service_for_non_responses(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+    from cairn_api.knowledge import assistant_repository
+    from cairn_api.knowledge.answer_models import AnswerModelOption, ConfiguredAnswerModel
+    from cairn_api.knowledge.answer_provider import OpenAIAnswerProvider
+    from cairn_api.knowledge.conversation_service import KnowledgeConversationService
+
+    session = MagicMock(spec=Session)
+    answer_service = Mock()
+    provider = OpenAIAnswerProvider(
+        base_url="https://provider.example/v1",
+        api_key="test-key",
+        model="test-model",
+        timeout_seconds=5,
+        protocol="anthropic",
+        client=httpx.Client(transport=httpx.MockTransport(lambda _req: httpx.Response(500))),
+    )
+    identity = _identity()
+    project_id = uuid4()
+    conv_id = uuid4()
+    service = KnowledgeConversationService(
+        session,
+        identity,
+        "session-token",
+        AUDIT,
+        answer_service,
+        answer_models={
+            "claude": ConfiguredAnswerModel(
+                info=AnswerModelOption(
+                    id="claude", name="Claude", model="test-model", protocol="anthropic"
+                ),
+                provider=provider,
+            )
+        },
+    )
+    row = SimpleNamespace(id=conv_id, org_id=identity.organization.id, project_id=project_id, revision=1)
+    monkeypatch.setattr(service, "_authorize", Mock(return_value=identity))
+    monkeypatch.setattr(service, "_conversation", Mock(return_value=row))
+    monkeypatch.setattr(service, "_replay", Mock(return_value=False))
+    monkeypatch.setattr(
+        assistant_repository,
+        "guidance",
+        Mock(return_value=(SimpleNamespace(id=None, name="岑宁", revision=0, model_id="claude"), None)),
+    )
+
+    with pytest.raises(ApiProblem) as raised:
+        service.append(
+            project_id,
+            conv_id,
+            turn_id=uuid4(),
+            expected_revision=1,
+            question="什么时候交付？",
+            on_paragraph=lambda _p: None,
+        )
+
+    assert (raised.value.status_code, raised.value.code) == (503, "answer_unavailable")
+    answer_service.answer.assert_not_called()
+
+
+def test_answer_and_conversation_error_boundaries_log_exception_type_without_secrets() -> None:
+    from io import StringIO
+
+    from cairn_api.knowledge.conversation_service import safe_knowledge_operation
+    from cairn_api.logging import configure_app_logging
+
+    stream = StringIO()
+    logger = configure_app_logging("WARNING", stream=stream)
+    try:
+        session = MagicMock(spec=Session)
+        search = Mock()
+        search.search.side_effect = RuntimeError("sensitive prompt detail")
+        service = KnowledgeAnswerService(
+            session, search, Mock(), policy=MagicMock(spec=AuthorizationPolicy), audit_secret=b"a" * 32
+        )
+
+        with pytest.raises(ApiProblem) as answer_err:
+            service.answer(identity=_identity(), project_id=uuid4(), question="什么时候交付？", audit=AUDIT)
+        assert answer_err.value.status_code == 500
+        output = stream.getvalue()
+        assert "Knowledge operation answer failed (RuntimeError)" in output
+        assert "sensitive prompt detail" not in output
+
+        @safe_knowledge_operation
+        def broken_op() -> None:
+            raise KeyError("secret-token-value")
+
+        stream.truncate(0)
+        stream.seek(0)
+        with pytest.raises(ApiProblem) as conv_err:
+            broken_op()
+        assert conv_err.value.status_code == 500
+        conv_output = stream.getvalue()
+        assert "Knowledge operation broken_op failed (KeyError)" in conv_output
+        assert "secret-token-value" not in conv_output
+    finally:
+        logger.handlers.clear()

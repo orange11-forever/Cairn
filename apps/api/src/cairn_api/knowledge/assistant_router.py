@@ -44,6 +44,8 @@ def get_service(
         request.cookies.get(settings.session_cookie_name),
         audit,
         answer_models=models,
+        user_limit=settings.search_user_limit_per_minute,
+        org_limit=settings.search_org_limit_per_minute,
     )
 
 

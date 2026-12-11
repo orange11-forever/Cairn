@@ -374,6 +374,7 @@ def test_complete_normal_upload_is_idempotent_and_creates_one_version_job_and_ev
         record.item.resource_version_id = version.id
         record.item.status = IngestionItemStatus.QUEUED
 
+    monkeypatch.setattr(repository, "get_upload", Mock(return_value=record))
     monkeypatch.setattr(repository, "get_upload_for_update", Mock(return_value=record))
     monkeypatch.setattr(repository, "create_resource_with_version", create_resource)
     monkeypatch.setattr(repository, "create_ingestion_job", create_job)
@@ -443,6 +444,7 @@ def test_complete_zip_upload_enqueues_expansion_without_creating_a_resource(
         record.upload.completed_at = NOW
         record.item.status = IngestionItemStatus.QUEUED
 
+    monkeypatch.setattr(repository, "get_upload", Mock(return_value=record))
     monkeypatch.setattr(repository, "get_upload_for_update", Mock(return_value=record))
     monkeypatch.setattr(repository, "create_resource_with_version", create_resource)
     monkeypatch.setattr(repository, "create_ingestion_job", create_job)
@@ -514,6 +516,7 @@ def test_complete_upload_persists_terminal_object_mismatch_without_creating_jobs
     identity = _identity(org_id)
     record = _record(org_id=org_id, project_id=project_id, intent=_intent())
     mark_failed = Mock()
+    monkeypatch.setattr(repository, "get_upload", Mock(return_value=record))
     monkeypatch.setattr(repository, "get_upload_for_update", Mock(return_value=record))
     monkeypatch.setattr(repository, "mark_item_failed", mark_failed)
     monkeypatch.setattr(repository, "refresh_batch_summary", Mock())
@@ -560,6 +563,7 @@ def test_complete_upload_maps_object_store_failures(
     mark_failed = Mock()
     refresh_summary = Mock()
     add_outbox = Mock()
+    monkeypatch.setattr(repository, "get_upload", Mock(return_value=record))
     monkeypatch.setattr(repository, "get_upload_for_update", Mock(return_value=record))
     monkeypatch.setattr(repository, "mark_item_failed", mark_failed)
     monkeypatch.setattr(repository, "refresh_batch_summary", refresh_summary)
@@ -576,18 +580,30 @@ def test_complete_upload_maps_object_store_failures(
 
     assert caught.value.status_code == status_code
     assert caught.value.code == code
-    policy.require_project.assert_called_once_with(
-        identity,
-        project_id,
-        ProjectPermission.WRITE,
-        for_update=True,
-    )
     if isinstance(failure, ObjectStoreUnavailable):
+        policy.require_project.assert_called_once_with(
+            identity,
+            project_id,
+            ProjectPermission.WRITE,
+        )
         mark_failed.assert_not_called()
         refresh_summary.assert_not_called()
         add_outbox.assert_not_called()
         session.add.assert_not_called()
     else:
+        assert policy.require_project.call_count == 2
+        assert policy.require_project.call_args_list[0].args == (
+            identity,
+            project_id,
+            ProjectPermission.WRITE,
+        )
+        assert policy.require_project.call_args_list[0].kwargs == {}
+        assert policy.require_project.call_args_list[1].args == (
+            identity,
+            project_id,
+            ProjectPermission.WRITE,
+        )
+        assert policy.require_project.call_args_list[1].kwargs == {"for_update": True}
         mark_failed.assert_called_once()
         refresh_summary.assert_called_once()
         add_outbox.assert_called_once()
@@ -608,6 +624,7 @@ def test_complete_expired_upload_fails_without_touching_object_store(
         expires_at=NOW,
     )
     mark_failed = Mock()
+    monkeypatch.setattr(repository, "get_upload", Mock(return_value=record))
     monkeypatch.setattr(repository, "get_upload_for_update", Mock(return_value=record))
     monkeypatch.setattr(repository, "mark_item_failed", mark_failed)
     monkeypatch.setattr(repository, "refresh_batch_summary", Mock())
@@ -625,3 +642,115 @@ def test_complete_expired_upload_fails_without_touching_object_store(
     assert caught.value.code == "upload_expired"
     object_store.stat.assert_not_called()
     assert mark_failed.call_args.kwargs["error_code"] == "upload_expired"
+
+
+def test_complete_upload_runs_object_store_stat_outside_database_transactions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from contextlib import contextmanager
+
+    session = MagicMock(spec=Session)
+    policy = MagicMock(spec=AuthorizationPolicy)
+    object_store = Mock(spec=ObjectStore)
+    org_id = uuid4()
+    project_id = uuid4()
+    identity = _identity(org_id)
+    record = _record(org_id=org_id, project_id=project_id, intent=_intent())
+    events: list[str] = []
+
+    @contextmanager
+    def begin():
+        events.append("tx_enter")
+        try:
+            yield
+        finally:
+            events.append("tx_exit")
+
+    def record_auth(*_args: object, **kwargs: object) -> None:
+        events.append("auth_locked" if kwargs.get("for_update") else "auth_read")
+
+    session.begin.side_effect = begin
+    policy.require_project.side_effect = record_auth
+
+    def fake_stat(*, object_key: str) -> ObjectStat:
+        events.append("s3_stat")
+        return ObjectStat(
+            size_bytes=record.upload.size_bytes,
+            content_type=record.upload.declared_media_type,
+            checksum_sha256=record.upload.sha256,
+        )
+
+    object_store.stat.side_effect = fake_stat
+    resource = KnowledgeResource(
+        id=uuid4(),
+        org_id=org_id,
+        project_id=project_id,
+        title=record.upload.original_file_name,
+        source_type="upload",
+        source_id=str(record.upload.id),
+        external_id=record.item.normalized_path,
+        created_by=identity.user.id,
+        created_at=NOW,
+        updated_at=NOW,
+    )
+    version = KnowledgeResourceVersion(
+        id=uuid4(),
+        org_id=org_id,
+        project_id=project_id,
+        resource_id=resource.id,
+        source_type="upload",
+        source_id=str(record.upload.id),
+        external_id=record.item.normalized_path,
+        source_version=record.upload.sha256,
+        object_key=record.upload.object_key,
+        media_type=record.upload.declared_media_type,
+        size_bytes=record.upload.size_bytes,
+        sha256=record.upload.sha256,
+        parser_profile="default-v1",
+        chunking_profile="default-v1",
+        status=ResourceVersionStatus.QUEUED,
+        created_at=NOW,
+    )
+    monkeypatch.setattr(repository, "get_upload", Mock(return_value=record))
+    monkeypatch.setattr(repository, "get_upload_for_update", Mock(return_value=record))
+    monkeypatch.setattr(repository, "create_resource_with_version", Mock(return_value=(resource, version)))
+    monkeypatch.setattr(repository, "create_ingestion_job", Mock())
+    monkeypatch.setattr(repository, "mark_upload_complete", Mock())
+    monkeypatch.setattr(repository, "refresh_batch_summary", Mock())
+    monkeypatch.setattr(repository, "add_project_outbox_event", Mock())
+
+    _service(session=session, policy=policy, object_store=object_store).complete_upload(
+        identity=identity,
+        project_id=project_id,
+        upload_id=record.upload.id,
+        audit=AUDIT,
+    )
+
+    assert events == [
+        "tx_enter",
+        "auth_read",
+        "tx_exit",
+        "s3_stat",
+        "tx_enter",
+        "auth_locked",
+        "tx_exit",
+    ]
+    session.expire_all.assert_called_once_with()
+
+
+def test_get_upload_for_update_uses_populate_existing() -> None:
+    session = MagicMock(spec=Session)
+    session.execute.return_value.one_or_none.return_value = None
+
+    assert (
+        repository.get_upload_for_update(
+            session,
+            org_id=uuid4(),
+            project_id=uuid4(),
+            upload_id=uuid4(),
+        )
+        is None
+    )
+
+    statement = session.execute.call_args.args[0]
+    assert statement.get_execution_options().get("populate_existing") is True

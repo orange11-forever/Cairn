@@ -270,10 +270,18 @@ export function createStageRunner(config, processManager) {
       );
     }
     if (stage === "minio") {
+      const minioEnvironment =
+        config.projectName && config.environment.CAIRN_OBJECT_STORE_ENDPOINT_URL
+          ? {
+              ...config.environment,
+              CAIRN_MINIO_SMOKE_PROJECT: config.projectName,
+              CAIRN_MINIO_SMOKE_ENDPOINT: config.environment.CAIRN_OBJECT_STORE_ENDPOINT_URL,
+            }
+          : config.environment;
       return processManager.run(
         process.execPath,
         ["scripts/minio-smoke.mjs"],
-        { env: config.environment },
+        { env: minioEnvironment },
       );
     }
     if (stage === "migrate") return nodeTask("db:migrate");
@@ -316,7 +324,10 @@ export function createStageRunner(config, processManager) {
       );
     }
     if (stage === "seed") return nodeTask("db:seed");
-    if (stage === "sdk") return nodeTask("check:sdk");
+    if (stage === "sdk") {
+      if (config.environment.CAIRN_VERIFY_SKIP_SDK === "1") return 0;
+      return nodeTask("check:sdk");
+    }
     if (stage === "embedding") {
       return processManager.start(
         process.execPath,

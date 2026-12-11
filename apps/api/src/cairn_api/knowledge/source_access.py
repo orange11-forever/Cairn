@@ -1,7 +1,9 @@
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import String, and_, exists, or_, select
+from sqlalchemy import and_, case, exists, or_, select
+from sqlalchemy import cast as sql_cast
+from sqlalchemy.dialects.postgresql import UUID as PostgreSQLUUID
 from sqlalchemy.orm import Session, aliased
 from sqlalchemy.sql.elements import ColumnElement
 
@@ -11,6 +13,8 @@ from cairn_api.knowledge.models import (
     ResourceSourceType,
 )
 from cairn_api.knowledge.source_models import KnowledgeSource
+
+_CANONICAL_UUID_PATTERN = r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
 
 
 def is_canonical_feishu_revision(value: object) -> bool:
@@ -41,6 +45,13 @@ def source_access_filter(
         resource.source_type.in_([ResourceSourceType.UPLOAD, ResourceSourceType.ZIP_ENTRY]),
         or_(version.id.is_(None), matching_provenance),
     )
+    parsed_source_id = case(
+        (
+            resource.source_id.op("~")(_CANONICAL_UUID_PATTERN),
+            sql_cast(resource.source_id, PostgreSQLUUID(as_uuid=True)),
+        ),
+        else_=None,
+    )
     configured_feishu_source = and_(
         resource.source_type == ResourceSourceType.FEISHU,
         version.id.is_not(None),
@@ -53,7 +64,7 @@ def source_access_filter(
                 source.status == "configured",
                 source.access_state == "available",
                 source.access_policy == "project_members",
-                source.id.cast(String) == resource.source_id,
+                source.id == parsed_source_id,
                 source.external_id == resource.external_id,
             )
         ),
@@ -114,6 +125,12 @@ def validate_index_source(
         return True
     if resource_type != ResourceSourceType.FEISHU:
         return False
+    try:
+        parsed_source_id = UUID(resource_source_id)
+    except ValueError:
+        return False
+    if str(parsed_source_id) != resource_source_id:
+        return False
 
     statement = select(KnowledgeSource.id).where(
         KnowledgeSource.org_id == org_id,
@@ -122,7 +139,7 @@ def validate_index_source(
         KnowledgeSource.status == "configured",
         KnowledgeSource.access_state == "available",
         KnowledgeSource.access_policy == "project_members",
-        KnowledgeSource.id.cast(String) == resource_source_id,
+        KnowledgeSource.id == parsed_source_id,
         KnowledgeSource.external_id == resource_external_id,
     )
     if lock_source:

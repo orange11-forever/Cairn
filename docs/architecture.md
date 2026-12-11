@@ -23,7 +23,15 @@ Task 18A Web 资源详情已交付：资源行在工作台中央打开资料标�
 
 Task 18B 资源操作已交付：仅最新资源列表声明 `canWrite` 且 `latestVersion.status=failed`、服务端返回 `latestVersion.retryable=true` 时允许重试；重试使用 Cookie CSRF 和请求中的精确 `resource_id`/`version_id`，严格接受 `200`，且返回体 `id` 与请求 `resource_id`、`latestVersion.id` 与请求 `version_id` 匹配。软删除使用列出当前资源名的行内确认，取消不发送请求，确认严格接受 `204` 空响应。变更不自动重试或离线回放，取消只取消浏览器操作且不承诺回滚；删除先取消当前项目相关读取，再清理列表、详情、引用缓存并重置当前项目搜索而不自动发起 `POST`，保留其他项目与上传跟踪。`401 session_invalid` 由 MutationCache 清理会话，已取消操作的迟到 `401` 不会使新会话失效；`404` 重检列表并按列表 `200`/`404` 决定局部资源或工作区隐藏，`409` 先刷新详情，契约错误须手动详情恢复后才重新提供操作。
 
-对象存储公开 `PUT` URL 必须与 Web 页面使用不同 origin；客户端拒绝同源上传 URL，避免浏览器自动携带同源 Cookie。对象存储 `PUT` 不携带 Identity credentials；预签名上传 URL 与签名 headers 仅存于局部运行时，不进入 DOM、Query/Mutation 缓存、日志或浏览器存储。文件与 ZIP 子条目展示安全状态和局部错误，完成确认及批次终止时刷新资源列表，搜索仅标记 stale，不自动重跑。取消、路由切换、批次替换和会话失效会停止未完成的浏览器操作；自动跟踪超时保留已知 queued/processing 事实，显示“后台仍在处理”并允许手动刷新。
+Web 部署中对象存储公开 `PUT` URL 必须与 Web 页面使用不同 origin；客户端默认拒绝同源上传 URL，避免浏览器自动携带同源 Cookie。仅 Windows 桌面运行时存在显式例外：随包 `LocalObjectStore` 通过受 `DesktopAccess` 保护的本机 `/desktop/objects/` 路径提供对象读写，前端仅在检测到桌面宿主且路径为 `/desktop/objects/` 时显式放行同源上传。对象存储 `PUT` 不携带 Identity credentials；预签名上传 URL 与签名 headers 仅存于局部运行时，不进入 DOM、Query/Mutation 缓存、日志或浏览器存储。文件与 ZIP 子条目展示安全状态和局部错误，完成确认及批次终止时刷新资源列表，搜索仅标记 stale，不自动重跑。取消、路由切换、批次替换和会话失效会停止未完成的浏览器操作；自动跟踪超时保留已知 queued/processing 事实，显示“后台仍在处理”并允许手动刷新。
+
+### Stage 3A 之后的增量交付
+
+在 Stage 3A 知识工作台与多轮助手基础之上，当前源码还已交付以下稳定边界：
+
+- **账号注册与身份绑定**：支持原生邮箱密码直接注册（不验证邮箱归属、不发送邮件，可通过 `CAIRN_REGISTRATION_ENABLED=false` 关闭）以及 GitHub/飞书 OAuth 首次注册与显式身份绑定（飞书前端入口暂撤，已有后端实现与数据保留，见[邮箱注册](native-registration.md)与[OAuth 登录说明](oauth-login.md)）。
+- **项目协作与智能体工作流**：已交付项目结构（阶段与里程碑）、任务详情编辑/前置依赖/只读任务节点图、共享产能排程情景、只读项目分析、项目规划预览与确认应用、助手项目操作、自然语言创建项目（预览/确认/防重放），以及各个人助手的独立项目管理对话与头像配置（见[项目结构](project-structure.md)与[任务编辑与依赖](task-editing.md)）。
+- **Windows 桌面运行时与代码工作区**：已交付基于 WinForms 与 WebView2 的 Windows x64 桌面应用，托管随包 PostgreSQL 18/pgvector、FastAPI、Worker 与 `LocalObjectStore`（经 `DesktopAccess` 隔离与 DPAPI 加密本地配置），并提供桌面代码工作区：GitHub Device 授权、本地仓库绑定与 Monaco 编辑/差异审阅、限量源码静态架构图、独立 Git worktree 多 Agent 编程/命令审批/PR 交付与交互终端（见[桌面使用说明](../apps/desktop/README.md)与[编程与终端](../apps/desktop/CODING.md)）。
 
 ## 目标架构
 

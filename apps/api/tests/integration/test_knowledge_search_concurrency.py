@@ -13,7 +13,13 @@ from cairn_api.knowledge.search_rate_limit import SearchRateLimiter
 from sqlalchemy import func, select
 
 from .authorization_helpers import seed_actor
-from .knowledge_helpers import MemoryObjectStore, knowledge_client, knowledge_settings, seed_project
+from .knowledge_helpers import (
+    MemoryObjectStore,
+    knowledge_client,
+    knowledge_settings,
+    pin_search_rate_limit_clock,
+    seed_project,
+)
 from .test_knowledge_search import SearchEmbedding
 
 
@@ -21,7 +27,9 @@ from .test_knowledge_search import SearchEmbedding
 def test_configured_user_limit_returns_429_and_retry_after_on_next_reservation(
     database: Database,
     test_database_url: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    pin_search_rate_limit_clock(monkeypatch)
     actor = seed_actor(database, MembershipRole.MEMBER)
     project_id = seed_project(database, actor, permission="read")
     with knowledge_client(
@@ -52,7 +60,9 @@ def test_configured_user_limit_returns_429_and_retry_after_on_next_reservation(
 def test_org_rejection_rolls_back_the_user_bucket_increment(
     database: Database,
     test_database_url: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    pin_search_rate_limit_clock(monkeypatch)
     first = seed_actor(database, MembershipRole.MEMBER)
     second = seed_actor(database, MembershipRole.MEMBER, org_id=first.organization_id)
     project_id = seed_project(database, first, permission="read")

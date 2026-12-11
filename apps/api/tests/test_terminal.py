@@ -61,13 +61,17 @@ def test_terminal_keeps_shell_input_unicode_cwd_resize_and_exit(workspace: tuple
             session.write("read -p 'VAL''UE' answer\r")
         until(lambda: 'VALUE' in session.snapshot(0).output)
         session.write('你好\r')
-        command = "[IO.File]::WriteAllText((Join-Path $PWD 'result.txt'), $answer)\r" if os.name == 'nt' else "printf '%s' \"$answer\" > result.txt\r"
+        command = (
+            "[IO.File]::WriteAllText((Join-Path $PWD 'result.tmp'), $answer); Move-Item -Force (Join-Path $PWD 'result.tmp') (Join-Path $PWD 'result.txt')\r"
+            if os.name == 'nt'
+            else "printf '%s' \"$answer\" > result.tmp && mv result.tmp result.txt\r"
+        )
         session.write(command)
         until(lambda: (root / 'child/result.txt').exists())
         assert (root / 'child/result.txt').read_text(encoding='utf-8') == '你好'
         session.resize(100, 30)
         if os.name != 'nt':
-            session.write('stty size > size.txt\r')
+            session.write('stty size > size.tmp && mv size.tmp size.txt\r')
             until(lambda: (root / 'child/size.txt').exists())
             assert (root / 'child/size.txt').read_text().strip() == '30 100'
         session.write('exit 7\r')
@@ -99,7 +103,7 @@ def test_ctrl_c_interrupts_foreground_without_closing_shell(workspace: tuple[Des
 
 def test_close_kills_child_tree_without_stopping_another_terminal(workspace: tuple[DesktopWorkspace, UUID, UUID, Path]) -> None:
     current, user, project, root = workspace
-    script = 'import os, subprocess, sys, time\nfrom pathlib import Path\nchild = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])\nPath("children.txt").write_text(str(os.getpid()) + "," + str(child.pid))\ntime.sleep(120)\n'
+    script = 'import os, subprocess, sys, time\nfrom pathlib import Path\nchild = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])\nPath("children.tmp").write_text(str(os.getpid()) + "," + str(child.pid))\nos.replace("children.tmp", "children.txt")\ntime.sleep(120)\n'
     (root / 'tree.py').write_text(script)
     service = terminal.TerminalManager(current)
     current.terminals = service
@@ -172,7 +176,7 @@ def test_background_process_is_killed_after_shell_exit(workspace: tuple[DesktopW
         workspace_id=RepositoryEditor(current, user, project).tree().workspace_id, allow_execution=True,
     ), lambda: None)
     session = service.session(user, project, snapshot.id)
-    session.write('sleep 120 & echo $! > child.pid\r')
+    session.write('sleep 120 & echo $! > child.pid.tmp && mv child.pid.tmp child.pid\r')
     until(lambda: (root / 'child.pid').exists())
     child = psutil.Process(int((root / 'child.pid').read_text()))
     session.write('exit\r')
@@ -183,7 +187,7 @@ def test_background_process_is_killed_after_shell_exit(workspace: tuple[DesktopW
 @pytest.mark.skipif(os.name == 'nt', reason='POSIX nonblocking input boundary')
 def test_backpressure_preserves_input_and_keeps_session_alive(workspace: tuple[DesktopWorkspace, UUID, UUID, Path]) -> None:
     current, user, project, root = workspace
-    (root / 'reader.py').write_text('import os, time, tty\nfrom pathlib import Path\ntty.setraw(0)\nPath("ready").touch()\ntime.sleep(.4)\nresult = b""\nwhile len(result) < 60000:\n    result += os.read(0, 8192)\nPath("received").write_bytes(result)\n')
+    (root / 'reader.py').write_text('import os, time, tty\nfrom pathlib import Path\ntty.setraw(0)\nPath("ready").touch()\ntime.sleep(.4)\nresult = b""\nwhile len(result) < 60000:\n    result += os.read(0, 8192)\nPath("received.tmp").write_bytes(result)\nos.replace("received.tmp", "received")\n')
     service = terminal.TerminalManager(current)
     current.terminals = service
     snapshot = service.start(user, project, terminal.TerminalStart(
@@ -247,3 +251,69 @@ def test_close_unblocks_windows_input_when_shell_is_suspended(workspace: tuple[D
     finally:
         if process.is_running():
             process.kill()
+
+
+def test_ring_buffer_preserves_exact_window_and_offsets_across_many_chunks() -> None:
+    from typing import Any, cast
+
+    class FakeProcess:
+        shell = 'bash'
+
+        def __init__(self) -> None:
+            self.resized: list[tuple[int, int]] = []
+            self.closed = False
+
+        def read(self) -> str:
+            return ''
+
+        def alive(self) -> bool:
+            return True
+
+        def exit_code(self) -> int | None:
+            return None
+
+        def resize(self, cols: int, rows: int) -> None:
+            self.resized.append((cols, rows))
+
+        def close(self) -> None:
+            self.closed = True
+
+    proc = FakeProcess()
+    session = terminal.TerminalSession(cast(Any, proc), '/tmp', lambda: None)
+    try:
+        chunks = [f'{i:06d}-abcd\n' for i in range(30_000)]
+        expected_full = ''
+        for chunk in chunks:
+            session.append(chunk)
+        expected_full = ''.join(chunks)
+        expected_tail = expected_full[-terminal.OUTPUT_BUFFER_CHARS :]
+        total = len(expected_full)
+        window_start = total - terminal.OUTPUT_BUFFER_CHARS
+
+        full_snap = session.snapshot(0)
+        assert full_snap.start_offset == window_start
+        assert full_snap.next_offset == total
+        assert full_snap.output == expected_tail
+
+        mid_offset = window_start + 12345
+        mid_snap = session.snapshot(mid_offset)
+        assert mid_snap.start_offset == mid_offset
+        assert mid_snap.next_offset == total
+        assert mid_snap.output == expected_tail[12345:]
+
+        assert session.snapshot(total).output == ''
+        assert session.snapshot(total + 100).output == ''
+
+        # Resize succeeds while running and acquires input_lock.
+        session.resize(120, 40)
+        assert proc.resized == [(120, 40)]
+    finally:
+        session.stop()
+
+    assert proc.closed is True
+    assert session.status == 'stopped'
+    # Resize after stop must reject with terminal_closed and preserve stopped status.
+    with pytest.raises(ApiProblem) as closed_err:
+        session.resize(80, 24)
+    assert closed_err.value.code == 'terminal_closed'
+    assert session.status == 'stopped'

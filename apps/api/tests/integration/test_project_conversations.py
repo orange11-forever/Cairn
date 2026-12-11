@@ -32,7 +32,13 @@ from sqlalchemy import delete, select
 from sqlalchemy.exc import OperationalError
 
 from .authorization_helpers import SeededActor, seed_actor
-from .knowledge_helpers import MemoryObjectStore, knowledge_client, knowledge_settings, seed_project
+from .knowledge_helpers import (
+    MemoryObjectStore,
+    knowledge_client,
+    knowledge_settings,
+    pin_search_rate_limit_clock,
+    seed_project,
+)
 from .test_knowledge_search import SearchEmbedding, seed_search_resource
 
 
@@ -494,8 +500,11 @@ def test_atomic_audit_failure_rolls_back_complete_turn(
 
 @pytest.mark.integration
 def test_unconfigured_model_and_rate_limit_preserve_readable_history(
-    database: Database, test_database_url: str
+    database: Database,
+    test_database_url: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    pin_search_rate_limit_clock(monkeypatch)
     actor, pid, _ = seed_conversation_boundary(database)
     prefix = f"/api/v1/projects/{pid}/knowledge"
     settings = knowledge_settings(test_database_url, search_user_limit_per_minute=1)

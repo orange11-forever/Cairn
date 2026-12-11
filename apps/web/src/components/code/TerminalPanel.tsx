@@ -10,7 +10,9 @@ import '../../../styles/terminal.css';
 export function TerminalPanel({ projectId, workspaceId, localPath }: {
   projectId: string; workspaceId?: string; localPath: string;
 }) {
-  const { session } = useSession();
+  const { session, reportSessionError } = useSession();
+  const reportSessionErrorRef = useRef(reportSessionError);
+  reportSessionErrorRef.current = reportSessionError;
   const host = useRef<HTMLDivElement>(null);
   const terminal = useRef<Terminal | null>(null);
   const current = useRef<TerminalSnapshot | null>(null);
@@ -21,6 +23,7 @@ export function TerminalPanel({ projectId, workspaceId, localPath }: {
   const [confirming, setConfirming] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [copyError, setCopyError] = useState<string | null>(null);
   const [connection, setConnection] = useState(0);
   const control = useRef<AbortController | null>(null);
   const running = snapshot?.status === 'running';
@@ -44,9 +47,11 @@ export function TerminalPanel({ projectId, workspaceId, localPath }: {
     offset.current = 0;
     setReady(false);
     setError(null);
+    setCopyError(null);
 
     function fail(cause: unknown) {
       if (signal.aborted) return;
+      reportSessionErrorRef.current(cause, signal);
       suspended = true;
       queued = '';
       view.options.disableStdin = true;
@@ -89,7 +94,15 @@ export function TerminalPanel({ projectId, workspaceId, localPath }: {
     const onData = view.onData(data => input.current(data));
     view.attachCustomKeyEventHandler(event => {
       if (event.type === 'keydown' && event.ctrlKey && event.shiftKey && event.code === 'KeyC') {
-        void navigator.clipboard.writeText(view.getSelection()).catch(fail);
+        setCopyError(null);
+        const write = navigator.clipboard?.writeText(view.getSelection());
+        if (!write) {
+          if (!signal.aborted) setCopyError('当前环境不支持剪贴板写入。');
+        } else {
+          void write.catch(() => {
+            if (!signal.aborted) setCopyError('无法复制到剪贴板，请检查剪贴板权限。');
+          });
+        }
         return false;
       }
       return true;
@@ -109,10 +122,26 @@ export function TerminalPanel({ projectId, workspaceId, localPath }: {
     theme();
     if (host.current.clientWidth) fit.fit();
 
+    let inFlight = false;
+    let hasPolled = false;
+
+    function scheduleNext(value: TerminalSnapshot | null) {
+      clearTimeout(polling);
+      polling = undefined;
+      if (suspended || signal.aborted || value === null || document.visibilityState === 'hidden') return;
+      polling = setTimeout(() => {
+        polling = undefined;
+        void poll();
+      }, value.status === 'running' ? 200 : 1000);
+    }
+
     async function poll() {
+      if (inFlight || suspended || signal.aborted) return;
+      inFlight = true;
       try {
         const value = await fetchTerminal(projectId, offset.current, signal);
         if (signal.aborted) return;
+        hasPolled = true;
         if (value?.id !== current.current?.id) {
           view.reset();
           queued = '';
@@ -122,7 +151,12 @@ export function TerminalPanel({ projectId, workspaceId, localPath }: {
           }
           if (value && value.startOffset > 0) {
             current.current = value;
-            polling = setTimeout(() => void poll(), 0);
+            if (!suspended && !signal.aborted && document.visibilityState !== 'hidden') {
+              polling = setTimeout(() => {
+                polling = undefined;
+                void poll();
+              }, 0);
+            }
             return;
           }
         }
@@ -138,12 +172,27 @@ export function TerminalPanel({ projectId, workspaceId, localPath }: {
         setSnapshot(value);
         setReady(true);
         view.options.disableStdin = suspended || value?.status !== 'running';
-        if (!suspended) polling = setTimeout(() => void poll(), value?.status === 'running' ? 200 : 1000);
+        scheduleNext(value);
       } catch (cause) { fail(cause); }
+      finally { inFlight = false; }
     }
-    void poll();
+
+    const onVisibilityChange = () => {
+      if (signal.aborted || suspended) return;
+      if (document.visibilityState === 'hidden') {
+        clearTimeout(polling);
+        polling = undefined;
+      } else if (!inFlight && (!hasPolled || current.current !== null)) {
+        clearTimeout(polling);
+        polling = undefined;
+        void poll();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    if (document.visibilityState !== 'hidden') void poll();
     return () => {
       controller.abort();
+      document.removeEventListener('visibilitychange', onVisibilityChange);
       clearTimeout(polling);
       clearTimeout(resizing);
       observer.disconnect();
@@ -160,13 +209,18 @@ export function TerminalPanel({ projectId, workspaceId, localPath }: {
     if (!session || !workspaceId || !control.current) return;
     setBusy(true);
     setError(null);
+    const signal = AbortSignal.any([control.current.signal, session.signal]);
     try {
-      const signal = AbortSignal.any([control.current.signal, session.signal]);
       const workspace = await fetchFileTree(projectId, signal);
       await startTerminal(projectId, { workspaceId: workspace.workspaceId, allowExecution: true, cols: Math.min(terminal.current?.cols ?? 100, 500), rows: Math.min(terminal.current?.rows ?? 24, 200) }, session.identity.csrfToken, signal);
       setConfirming(false);
       setConnection(value => value + 1);
-    } catch (cause) { if (!control.current.signal.aborted) setError(cause instanceof Error ? cause.message : '无法启动终端'); }
+    } catch (cause) {
+      if (!signal.aborted) {
+        reportSessionError(cause, signal);
+        setError(cause instanceof Error ? cause.message : '无法启动终端');
+      }
+    }
     finally { setBusy(false); }
   }
 
@@ -181,7 +235,12 @@ export function TerminalPanel({ projectId, workspaceId, localPath }: {
       setSnapshot(result);
       if (terminal.current) terminal.current.options.disableStdin = true;
       setConnection(value => value + 1);
-    } catch (cause) { if (!session.signal.aborted) setError(cause instanceof Error ? cause.message : '关闭终端失败'); }
+    } catch (cause) {
+      if (!session.signal.aborted) {
+        reportSessionError(cause, session.signal);
+        setError(cause instanceof Error ? cause.message : '关闭终端失败');
+      }
+    }
     finally { setBusy(false); }
   }
 
@@ -213,6 +272,7 @@ export function TerminalPanel({ projectId, workspaceId, localPath }: {
       <button type="button" className="terminal-confirm-start" disabled={!workspaceId || busy || !!error} onClick={() => void start()}>{busy ? '正在启动…' : '允许并启动'}</button>
     </div>}
     {error && <div className="terminal-error" role="alert">{error}<button type="button" disabled={busy} onClick={() => setConnection(value => value + 1)}>重新连接</button></div>}
+    {copyError && <div className="terminal-error" role="alert">{copyError}<button type="button" onClick={() => setCopyError(null)}>关闭</button></div>}
     {snapshot?.error && <p className="terminal-error" role="alert">{snapshot.error}</p>}
     <div className="terminal-surface">
       <div className="terminal-screen" ref={host} aria-label="终端输入与输出" hidden={!snapshot} />

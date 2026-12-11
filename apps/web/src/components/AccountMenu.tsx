@@ -1,4 +1,5 @@
-import { Link } from "react-router-dom";
+import { useEffect, useRef } from "react";
+import { Link, useLocation } from "react-router-dom";
 import type { IdentityContext } from "../api/auth.ts";
 import type { ApiError } from "../api/errors.ts";
 import { LogOut, UserRound } from "lucide-react";
@@ -16,8 +17,35 @@ export function AccountMenu({
   appearance?: React.ReactNode;
 }) {
   const accountName = identity.user.displayName ?? identity.user.email ?? "Cairn 用户";
+  const detailsRef = useRef<HTMLDetailsElement>(null);
+  const { pathname } = useLocation();
+
+  useEffect(() => {
+    if (detailsRef.current) detailsRef.current.open = false;
+  }, [pathname]);
+
+  useEffect(() => {
+    const handlePointerDown = (event: PointerEvent) => {
+      const details = detailsRef.current;
+      if (!details?.open) return;
+      if (!details.contains(event.target as Node)) details.open = false;
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      const details = detailsRef.current;
+      if (event.key !== "Escape" || !details?.open) return;
+      details.open = false;
+      details.querySelector("summary")?.focus();
+    };
+    document.addEventListener("pointerdown", handlePointerDown);
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("pointerdown", handlePointerDown);
+      document.removeEventListener("keydown", handleKeyDown);
+    };
+  }, []);
+
   return (
-    <details className="account-menu">
+    <details className="account-menu" ref={detailsRef}>
       <summary title={accountName}>
         <UserRound aria-hidden="true" size={18} strokeWidth={1.8} />
         <span className="current-user account-label-full">{accountName}</span>

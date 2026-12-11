@@ -40,7 +40,7 @@ def get_current_identity(
     settings = get_request_settings(request)
     return AuthService(session, settings).restore(
         session_token=request.cookies.get(settings.session_cookie_name),
-        audit=get_audit_context(request),
+        audit=None,
     )
 
 

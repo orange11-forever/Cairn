@@ -1,5 +1,6 @@
 """Structure requests reject lost revision and unsafe grouping patches."""
 
+from typing import Any
 from uuid import uuid4
 
 import pytest
@@ -171,29 +172,16 @@ def test_create_cannot_set_archived(
     ],
 )
 def test_openapi_documents_observable_structure_and_grouping_conflicts(
-    path: str, method: str, codes: set[str]
+    path: str,
+    method: str,
+    codes: set[str],
+    default_openapi_schema: dict[str, Any],
 ) -> None:
-    from cairn_api.app import create_app
-    from cairn_api.db.session import Database
-    from cairn_api.settings import Settings
-
-    database = Database("postgresql+psycopg://unused/unused")
-    try:
-        app = create_app(
-            Settings(
-                environment="test",
-                database_url="postgresql+psycopg://unused/unused",
-                _env_file=None,  # pyright: ignore[reportCallIssue]
-            ),
-            database,
-        )
-        response = app.openapi()["paths"][path][method]["responses"]["409"]
-        assert all(code in response["description"] for code in codes), response["description"]
-        assert response["content"]["application/json"]["schema"]["$ref"].endswith("/ErrorBody")
-        assert set(response["headers"]) == {
-            "X-Request-ID",
-            "Cache-Control",
-            "X-Content-Type-Options",
-        }
-    finally:
-        database.dispose()
+    response = default_openapi_schema["paths"][path][method]["responses"]["409"]
+    assert all(code in response["description"] for code in codes), response["description"]
+    assert response["content"]["application/json"]["schema"]["$ref"].endswith("/ErrorBody")
+    assert set(response["headers"]) == {
+        "X-Request-ID",
+        "Cache-Control",
+        "X-Content-Type-Options",
+    }

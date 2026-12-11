@@ -1,3 +1,4 @@
+import logging
 import math
 import re
 from abc import ABC, abstractmethod
@@ -65,6 +66,7 @@ _LOCATOR_TYPES = (
 _LOCATOR_ADAPTER: TypeAdapter[KnowledgeLocator] = TypeAdapter(KnowledgeLocator)
 
 _DISALLOWED_CONTROLS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
+logger = logging.getLogger(__name__)
 
 
 def normalize_parser_text(text: str) -> str:
@@ -153,7 +155,18 @@ class DocumentParser(ABC):
             return blocks
         except WorkerFailure:
             raise
-        except Exception:  # noqa: BLE001 -- convert every parser failure to a bounded fact.
+        except Exception as error:  # noqa: BLE001 -- convert every parser failure to a bounded fact.
+            logger.warning(
+                "Document parser failed parser=%s error_code=%s error_type=%s",
+                type(self).__name__,
+                "parser_failed",
+                type(error).__name__,
+                extra={
+                    "parser": type(self).__name__,
+                    "error_code": "parser_failed",
+                    "error_type": type(error).__name__,
+                },
+            )
             raise WorkerFailure("parser_failed", "", retryable=False) from None
 
     @abstractmethod

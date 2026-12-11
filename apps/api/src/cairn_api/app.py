@@ -295,9 +295,14 @@ def create_app(
         exc: Exception,
     ) -> JSONResponse:
         trace_id = get_request_id(request)
+        suppress_exc_info = (
+            request.url.path.startswith(("/api/v1/tasks/", "/api/v1/projects"))
+            and not request.url.path.endswith("/events")
+        )
         logger.error(
-            "Unhandled API exception",
-            exc_info=None if request.url.path.startswith(("/api/v1/tasks/", "/api/v1/projects")) and not request.url.path.endswith("/events") else exc,
+            "Unhandled API exception (%s)",
+            type(exc).__name__,
+            exc_info=None if suppress_exc_info else exc,
             extra={"request_id": trace_id},
         )
         response = error_response(
@@ -307,7 +312,7 @@ def create_app(
             trace_id=trace_id,
         )
         # ServerErrorMiddleware handles unexpected errors outside the HTTP middleware.
-        if request.url.path.startswith("/api/v1/auth/"):
+        if request.url.path.startswith(("/api/v1/auth/", "/api/v1/desktop/")):
             response.headers["Cache-Control"] = "no-store"
             response.headers["Referrer-Policy"] = "no-referrer"
         return response

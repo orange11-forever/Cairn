@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Drawing;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
@@ -43,21 +44,42 @@ internal sealed class CairnWindow : Form
     private bool busy;
     private bool handlingDesktopCommand;
     private readonly Label status = new Label();
+    private readonly FlowLayoutPanel recoveryActions = new FlowLayoutPanel();
     private readonly Button retryStartup = new Button();
+    private readonly Button configureModelsButton = new Button();
+    private readonly Button restoreBackupButton = new Button();
+    private readonly Button openDataFolderButton = new Button();
+    private static readonly Regex KnowledgeDownloadPath = new Regex(
+        @"\A/api/v1/projects/[A-Za-z0-9_-]+/knowledge/resources/[A-Za-z0-9_-]+/download\z",
+        RegexOptions.CultureInvariant);
+    private static readonly Regex GitHubPullRequestUri = new Regex(
+        @"\Ahttps://github\.com/[A-Za-z0-9-]+/[A-Za-z0-9_.-]+/pull/[1-9][0-9]*\z",
+        RegexOptions.CultureInvariant);
+    private const int MaxDiagnosticsChars = 64 * 1024;
+    private const int ModelCommandTimeoutMs = 60000;
+    private const int DataCommandTimeoutMs = 300000;
     private string modelDescription = "模型状态尚未读取。";
 
     [DllImport("dwmapi.dll")]
     private static extern int DwmSetWindowAttribute(IntPtr window, int attribute, ref int value, int size);
 
+    private static void TrySetWindowAttribute(IntPtr handle, int attribute, int value)
+    {
+        DwmSetWindowAttribute(handle, attribute, ref value, 4);
+    }
+
     private void ApplyWindowTheme(bool dark)
     {
+        if (!IsHandleCreated || IsDisposed) return;
         int enabled = dark ? 1 : 0;
         int caption = dark ? 0x2b2017 : 0xfdfcfc;
         int foreground = dark ? 0xf5ede6 : 0x422b18;
-        Marshal.ThrowExceptionForHR(DwmSetWindowAttribute(Handle, 20, ref enabled, 4));
-        Marshal.ThrowExceptionForHR(DwmSetWindowAttribute(Handle, 35, ref caption, 4));
-        Marshal.ThrowExceptionForHR(DwmSetWindowAttribute(Handle, 34, ref caption, 4));
-        Marshal.ThrowExceptionForHR(DwmSetWindowAttribute(Handle, 36, ref foreground, 4));
+        // Best-effort titlebar tinting: attribute 20 requires Win10 20H1+,
+        // and attributes 34/35/36 require Win11 22000+ (Win10 returns E_INVALIDARG).
+        TrySetWindowAttribute(Handle, 20, enabled);
+        TrySetWindowAttribute(Handle, 35, caption);
+        TrySetWindowAttribute(Handle, 34, caption);
+        TrySetWindowAttribute(Handle, 36, foreground);
     }
 
     public CairnWindow(string[] args)
@@ -75,22 +97,68 @@ internal sealed class CairnWindow : Form
         status.Dock = DockStyle.Fill;
         status.TextAlign = ContentAlignment.MiddleCenter;
         status.Font = new Font("Microsoft YaHei UI", 12);
+        status.Padding = new Padding(24, 64, 24, 24);
         Controls.Add(status);
-        retryStartup.Text = "重试启动";
-        retryStartup.Size = new Size(100, 36);
-        retryStartup.Location = new Point(ClientSize.Width - 120, 16);
-        retryStartup.Anchor = AnchorStyles.Top | AnchorStyles.Right;
-        retryStartup.Font = new Font("Microsoft YaHei UI", 9);
+        recoveryActions.AutoSize = true;
+        recoveryActions.WrapContents = true;
+        recoveryActions.FlowDirection = FlowDirection.RightToLeft;
+        recoveryActions.Dock = DockStyle.Top;
+        recoveryActions.Padding = new Padding(16, 16, 16, 8);
+        recoveryActions.BackColor = Color.Transparent;
+        recoveryActions.Visible = false;
+        ConfigureRecoveryButton(retryStartup, "重试启动");
+        ConfigureRecoveryButton(configureModelsButton, "AI / API 配置");
+        ConfigureRecoveryButton(restoreBackupButton, "从备份恢复");
+        ConfigureRecoveryButton(openDataFolderButton, "打开数据目录");
         retryStartup.Click += async (s, e) => {
             if (busy) return;
-            busy = true; retryStartup.Enabled = false;
+            busy = true; SetRecoveryEnabled(false);
             try { await StopRuntime(); await StartRuntime(); }
             catch (Exception error) { ShowFailure(error); }
-            finally { busy = false; retryStartup.Enabled = true; }
+            finally { busy = false; if (status.Visible) SetRecoveryEnabled(true); }
         };
-        status.Controls.Add(retryStartup);
+        configureModelsButton.Click += async (s, e) => { await ConfigureModels(); };
+        restoreBackupButton.Click += async (s, e) => { await Restore(); };
+        openDataFolderButton.Click += (s, e) => { OpenDataFolder(); };
+        recoveryActions.Controls.Add(retryStartup);
+        recoveryActions.Controls.Add(configureModelsButton);
+        recoveryActions.Controls.Add(restoreBackupButton);
+        recoveryActions.Controls.Add(openDataFolderButton);
+        status.Controls.Add(recoveryActions);
         Shown += async (s, e) => { FitInitialBounds(); try { await StartRuntime(); } catch (Exception error) { ShowFailure(error); } };
         FormClosing += OnClosing;
+    }
+
+    private static void ConfigureRecoveryButton(Button button, string text)
+    {
+        button.Text = text;
+        button.AccessibleName = text;
+        button.AutoSize = true;
+        button.MinimumSize = new Size(100, 36);
+        button.Font = new Font("Microsoft YaHei UI", 9);
+        button.Margin = new Padding(8, 0, 0, 0);
+        button.Padding = new Padding(8, 0, 8, 0);
+    }
+
+    private void SetRecoveryEnabled(bool enabled)
+    {
+        retryStartup.Enabled = enabled;
+        configureModelsButton.Enabled = enabled;
+        restoreBackupButton.Enabled = enabled;
+        openDataFolderButton.Enabled = enabled;
+    }
+
+    private void OpenDataFolder()
+    {
+        try
+        {
+            string target = Directory.Exists(data) ? data : Path.GetDirectoryName(data);
+            if (!string.IsNullOrEmpty(target) && Directory.Exists(target))
+                Process.Start("explorer.exe", Quote(target));
+            else
+                MessageBox.Show(this, "数据目录尚未创建：\n" + data, "打开数据目录");
+        }
+        catch (Exception error) { MessageBox.Show(this, error.Message, "无法打开数据目录", MessageBoxButtons.OK, MessageBoxIcon.Error); }
     }
 
     private void FitInitialBounds()
@@ -120,6 +188,40 @@ internal sealed class CairnWindow : Form
             case "\"cairn:repository:folder\"": return "repository-folder";
             default: return null;
         }
+    }
+
+    internal static string NewWindowAction(string expectedOrigin, string targetUri)
+    {
+        Uri destination;
+        if (string.IsNullOrEmpty(targetUri) || !Uri.TryCreate(targetUri, UriKind.Absolute, out destination))
+            return null;
+        if (!string.IsNullOrEmpty(destination.UserInfo))
+            return null;
+        if (!string.IsNullOrEmpty(expectedOrigin) &&
+            destination.GetLeftPart(UriPartial.Authority) == expectedOrigin &&
+            string.IsNullOrEmpty(destination.Fragment))
+        {
+            if (string.IsNullOrEmpty(destination.Query) &&
+                KnowledgeDownloadPath.IsMatch(destination.AbsolutePath))
+                return "download";
+            if (destination.AbsolutePath.StartsWith("/desktop/objects/", StringComparison.Ordinal) &&
+                destination.AbsolutePath.Length > "/desktop/objects/".Length)
+                return "download";
+            return null;
+        }
+        if (destination.Scheme == Uri.UriSchemeHttps &&
+            string.Equals(destination.Host, "github.com", StringComparison.OrdinalIgnoreCase) &&
+            destination.IsDefaultPort &&
+            string.IsNullOrEmpty(destination.Query) &&
+            string.IsNullOrEmpty(destination.Fragment) &&
+            destination.AbsoluteUri == targetUri &&
+            GitHubPullRequestUri.IsMatch(targetUri))
+        {
+            string[] segments = destination.AbsolutePath.Split('/');
+            if (segments.Length == 5 && segments[2] != "." && segments[2] != "..")
+                return "external";
+        }
+        return null;
     }
 
     private void ShowDiagnostics()
@@ -160,22 +262,63 @@ internal sealed class CairnWindow : Form
         busy = true;
         try
         {
-        retryStartup.Enabled = false;
+        recoveryActions.Visible = false; SetRecoveryEnabled(false);
         status.Text = "正在启动本地服务…"; status.Visible = true;
         runtime = CreateRuntime("serve", data, null);
-        string diagnostics = "";
-        runtime.ErrorDataReceived += (s, e) => { if (e.Data != null) diagnostics += e.Data + "\n"; };
+        const string truncatedNotice = "\n...(已截断，完整日志请查看 runtime.log)";
+        int maxCapturedChars = MaxDiagnosticsChars - truncatedNotice.Length;
+        var diagnosticsLock = new object();
+        var diagnosticsBuffer = new System.Text.StringBuilder();
+        bool diagnosticsTruncated = false;
+        Func<string> readDiagnostics = () => {
+            lock (diagnosticsLock) { return diagnosticsBuffer.ToString(); }
+        };
+        var errorDone = new TaskCompletionSource<bool>();
+        runtime.ErrorDataReceived += (s, e) => {
+            if (e.Data == null) { errorDone.TrySetResult(true); return; }
+            lock (diagnosticsLock)
+            {
+                if (diagnosticsTruncated) return;
+                int remaining = maxCapturedChars - diagnosticsBuffer.Length;
+                if (remaining <= 0)
+                {
+                    diagnosticsBuffer.Append(truncatedNotice);
+                    diagnosticsTruncated = true;
+                    return;
+                }
+                string entry = e.Data + "\n";
+                if (entry.Length <= remaining)
+                {
+                    diagnosticsBuffer.Append(entry);
+                }
+                else
+                {
+                    diagnosticsBuffer.Append(entry, 0, remaining);
+                    diagnosticsBuffer.Append(truncatedNotice);
+                    diagnosticsTruncated = true;
+                }
+            }
+        };
+        var readyLine = new TaskCompletionSource<string>();
+        runtime.OutputDataReceived += (s, e) => {
+            if (!readyLine.Task.IsCompleted) readyLine.TrySetResult(e.Data);
+        };
         Process launched = runtime;
         runtime.Exited += (s, e) => {
             if (!stopping && !closing && IsHandleCreated)
-                BeginInvoke((Action)(() => { if (runtime == launched && !stopping && !closing) ShowFailure(new Exception("本地服务已退出。\n" + diagnostics)); }));
+                BeginInvoke((Action)(() => { if (runtime == launched && !stopping && !closing) ShowFailure(new Exception("本地服务已退出。\n" + readDiagnostics())); }));
         };
-        runtime.Start(); runtime.BeginErrorReadLine();
-        var lineTask = runtime.StandardOutput.ReadLineAsync();
-        if (await Task.WhenAny(lineTask, Task.Delay(120000)) != lineTask)
+        runtime.Start();
+        runtime.BeginErrorReadLine();
+        runtime.BeginOutputReadLine();
+        if (await Task.WhenAny(readyLine.Task, Task.Delay(120000)) != readyLine.Task)
             throw new Exception("本地服务启动超时。请查看 " + Path.Combine(data, "logs", "runtime.log"));
-        string line = await lineTask;
-        if (line == null) throw new Exception("本地服务启动失败。\n" + diagnostics);
+        string line = await readyLine.Task;
+        if (line == null)
+        {
+            await Task.WhenAny(errorDone.Task, Task.Delay(1000));
+            throw new Exception("本地服务启动失败。\n" + readDiagnostics());
+        }
         var ready = new JavaScriptSerializer().Deserialize<System.Collections.Generic.Dictionary<string, object>>(line);
         origin = (string)ready["origin"];
         if (ready.ContainsKey("modelStatus")) modelDescription = DescribeModels((Dictionary<string, object>)ready["modelStatus"]);
@@ -209,7 +352,7 @@ internal sealed class CairnWindow : Form
                     case "models": await ConfigureModels(); break;
                     case "backup": await Backup(); break;
                     case "restore": await Restore(); break;
-                    case "folder": Process.Start("explorer.exe", Quote(data)); break;
+                    case "folder": OpenDataFolder(); break;
                     case "diagnostics": ShowDiagnostics(); break;
                     case "github-authorize":
                         Process.Start(new ProcessStartInfo("https://github.com/login/device") { UseShellExecute = true });
@@ -233,19 +376,49 @@ internal sealed class CairnWindow : Form
         var cookie = cookies.CreateCookie((string)ready["cookie"], (string)ready["token"], "127.0.0.1", "/");
         cookie.IsHttpOnly = true; cookie.SameSite = CoreWebView2CookieSameSiteKind.Strict;
         cookies.AddOrUpdateCookie(cookie);
+        var downloadNavigations = new HashSet<ulong>();
         web.CoreWebView2.NavigationStarting += (s, e) => {
             Uri destination;
-            if (!Uri.TryCreate(e.Uri, UriKind.Absolute, out destination) || destination.GetLeftPart(UriPartial.Authority) != origin) e.Cancel = true;
+            if (!Uri.TryCreate(e.Uri, UriKind.Absolute, out destination) || destination.GetLeftPart(UriPartial.Authority) != origin)
+            {
+                e.Cancel = true;
+                return;
+            }
+            if (NewWindowAction(origin, e.Uri) == "download")
+                downloadNavigations.Add(e.NavigationId);
         };
         web.CoreWebView2.NavigationCompleted += (s, e) => {
-            if (!closing && !stopping &&
-                ((!e.IsSuccess && e.WebErrorStatus != CoreWebView2WebErrorStatus.OperationCanceled) || e.HttpStatusCode >= 400))
+            bool isDownload = downloadNavigations.Remove(e.NavigationId);
+            if (closing || stopping) return;
+            if (isDownload && e.HttpStatusCode < 400 &&
+                (e.IsSuccess ||
+                 e.WebErrorStatus == CoreWebView2WebErrorStatus.ConnectionAborted ||
+                 e.WebErrorStatus == CoreWebView2WebErrorStatus.OperationCanceled))
+                return;
+            if ((!e.IsSuccess && e.WebErrorStatus != CoreWebView2WebErrorStatus.OperationCanceled) || e.HttpStatusCode >= 400)
                 ShowFailure(new Exception("界面加载失败，请重试启动。\n" + e.WebErrorStatus + "（HTTP " + e.HttpStatusCode + "）"));
         };
-        web.CoreWebView2.NewWindowRequested += (s, e) => { e.Handled = true; };
+        web.CoreWebView2.NewWindowRequested += (s, e) => {
+            e.Handled = true;
+            if (closing || stopping) return;
+            string action = NewWindowAction(origin, e.Uri);
+            if (action == "download")
+            {
+                web.CoreWebView2.Navigate(e.Uri);
+            }
+            else if (action == "external")
+            {
+                Uri external;
+                if (Uri.TryCreate(e.Uri, UriKind.Absolute, out external))
+                {
+                    try { Process.Start(new ProcessStartInfo(external.AbsoluteUri) { UseShellExecute = true }); }
+                    catch (Exception error) { BeginInvoke((Action)(() => MessageBox.Show(this, error.Message, "无法打开链接", MessageBoxButtons.OK, MessageBoxIcon.Error))); }
+                }
+            }
+        };
         web.CoreWebView2.PermissionRequested += (s, e) => { e.State = CoreWebView2PermissionState.Deny; };
         web.CoreWebView2.Navigate(origin);
-        status.Visible = false; retryStartup.Enabled = true;
+        status.Visible = false; recoveryActions.Visible = false; SetRecoveryEnabled(true);
         }
         catch (Exception startupError)
         {
@@ -280,17 +453,97 @@ internal sealed class CairnWindow : Form
         finally { stopping = false; }
     }
 
-    private async Task RunDataCommand(string command, string directory, string archive)
+    private static void TryKillProcess(Process process)
+    {
+        try
+        {
+            if (!process.HasExited) process.Kill();
+        }
+        catch (InvalidOperationException) { }
+        catch (System.ComponentModel.Win32Exception) { }
+    }
+
+    private static async Task WriteStandardInputAsync(Process process, string payload)
+    {
+        using (var input = new StreamWriter(process.StandardInput.BaseStream, new System.Text.UTF8Encoding(false)))
+        {
+            await input.WriteAsync(payload);
+            await input.FlushAsync();
+        }
+    }
+
+    private static async Task KillAndDrainAsync(Process process, Task<string> errors, Task<string> output)
+    {
+        TryKillProcess(process);
+        await Task.Run(() => {
+            try { process.WaitForExit(5000); }
+            catch (InvalidOperationException) { }
+            catch (System.ComponentModel.Win32Exception) { }
+        });
+        await Task.WhenAny(Task.WhenAll(errors, output), Task.Delay(2000));
+    }
+
+    private async Task<string> RunBoundedCommand(
+        string command,
+        string directory,
+        string archive,
+        string stdinPayload,
+        int timeoutMs,
+        string failurePrefix,
+        string timeoutMessage)
     {
         using (Process process = CreateRuntime(command, directory, archive))
         {
             process.Start();
             Task<string> errors = process.StandardError.ReadToEndAsync();
             Task<string> output = process.StandardOutput.ReadToEndAsync();
-            await Task.Run(() => process.WaitForExit());
-            string error = await errors; await output;
-            if (process.ExitCode != 0) throw new Exception("数据操作失败。\n" + error);
+            try
+            {
+                var elapsed = Stopwatch.StartNew();
+                if (stdinPayload != null)
+                {
+                    Task writeTask = WriteStandardInputAsync(process, stdinPayload);
+                    if (await Task.WhenAny(writeTask, Task.Delay(timeoutMs)) != writeTask)
+                    {
+                        await KillAndDrainAsync(process, errors, output);
+                        throw new TimeoutException(timeoutMessage);
+                    }
+                    await writeTask;
+                }
+                else
+                {
+                    process.StandardInput.Close();
+                }
+                int remainingMs = Math.Max(0, timeoutMs - (int)Math.Min(timeoutMs, elapsed.ElapsedMilliseconds));
+                bool exited = await Task.Run(() => process.WaitForExit(remainingMs));
+                if (!exited)
+                {
+                    await KillAndDrainAsync(process, errors, output);
+                    throw new TimeoutException(timeoutMessage);
+                }
+                string error = await errors;
+                string response = await output;
+                if (process.ExitCode != 0) throw new Exception(failurePrefix + "\n" + error);
+                return response;
+            }
+            catch
+            {
+                TryKillProcess(process);
+                throw;
+            }
         }
+    }
+
+    private async Task RunDataCommand(string command, string directory, string archive)
+    {
+        await RunBoundedCommand(
+            command,
+            directory,
+            archive,
+            null,
+            DataCommandTimeoutMs,
+            "数据操作失败。",
+            "数据操作超时（超过 300 秒），已终止进程。请查看日志或重试。");
     }
 
     private async Task Backup()
@@ -300,7 +553,7 @@ internal sealed class CairnWindow : Form
         {
             if (dialog.ShowDialog(this) != DialogResult.OK) return;
             if (File.Exists(dialog.FileName)) { MessageBox.Show("请选择新的文件名，已有备份会保留。"); return; }
-            busy = true; retryStartup.Enabled = false;
+            busy = true; SetRecoveryEnabled(false);
             try
             {
                 await StopRuntime();
@@ -321,13 +574,17 @@ internal sealed class CairnWindow : Form
         {
             if (archive.ShowDialog(this) != DialogResult.OK || folder.ShowDialog(this) != DialogResult.OK) return;
             string destination = Path.Combine(folder.SelectedPath, "Cairn-restored-" + DateTime.Now.ToString("yyyyMMdd-HHmmss"));
-            busy = true; retryStartup.Enabled = false;
+            busy = true; SetRecoveryEnabled(false);
             try
             {
                 await StopRuntime(); status.Text = "正在校验并恢复备份…";
                 await RunDataCommand("restore", destination, archive.FileName);
                 data = destination;
-                if (!customData) File.WriteAllText(locationFile, data);
+                if (!customData)
+                {
+                    Directory.CreateDirectory(Path.GetDirectoryName(locationFile));
+                    File.WriteAllText(locationFile, data);
+                }
             }
             catch (Exception error) { MessageBox.Show(error.Message, "恢复失败"); }
             finally { busy = false; try { await StartRuntime(); } catch (Exception error) { ShowFailure(error); } }
@@ -345,22 +602,16 @@ internal sealed class CairnWindow : Form
 
     private async Task<Dictionary<string, object>> RunModelCommand(string command, Dictionary<string, object> payload)
     {
-        using (Process process = CreateRuntime(command, data, null))
-        {
-            process.Start();
-            Task<string> errors = process.StandardError.ReadToEndAsync();
-            Task<string> output = process.StandardOutput.ReadToEndAsync();
-            using (var input = new StreamWriter(process.StandardInput.BaseStream, new System.Text.UTF8Encoding(false)))
-            {
-                if (payload != null) await input.WriteAsync(new JavaScriptSerializer().Serialize(payload));
-                await input.FlushAsync();
-            }
-            await Task.Run(() => process.WaitForExit());
-            string error = await errors;
-            string response = await output;
-            if (process.ExitCode != 0) throw new Exception("模型设置操作失败。\n" + error);
-            return new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(response);
-        }
+        string serialized = payload == null ? null : new JavaScriptSerializer().Serialize(payload);
+        string response = await RunBoundedCommand(
+            command,
+            data,
+            null,
+            serialized,
+            ModelCommandTimeoutMs,
+            "模型设置操作失败。",
+            "模型设置操作超时（超过 60 秒），已终止进程。请查看 " + Path.Combine(data, "logs", "runtime.log"));
+        return new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(response);
     }
 
     private async Task ConfigureModels()
@@ -369,7 +620,7 @@ internal sealed class CairnWindow : Form
         bool restart = runtime != null && !runtime.HasExited;
         string previousStatus = status.Text;
         bool changed = false;
-        busy = true; retryStartup.Enabled = false;
+        busy = true; SetRecoveryEnabled(false);
         try
         {
             bool previouslyExited = runtime != null && runtime.HasExited;
@@ -395,7 +646,7 @@ internal sealed class CairnWindow : Form
                 try { await StartRuntime(); }
                 catch (Exception error) { ShowFailure(error); }
             }
-            else { status.Text = previousStatus; status.Visible = true; retryStartup.Enabled = true; retryStartup.BringToFront(); }
+            else { status.Text = previousStatus; status.Visible = true; recoveryActions.Visible = true; SetRecoveryEnabled(true); recoveryActions.BringToFront(); }
         }
     }
 
@@ -405,8 +656,9 @@ internal sealed class CairnWindow : Form
         status.Visible = true;
         status.Text = "Cairn 未能继续运行\n\n" + error.Message;
         status.BringToFront();
-        retryStartup.Enabled = true;
-        retryStartup.BringToFront();
+        recoveryActions.Visible = true;
+        SetRecoveryEnabled(true);
+        recoveryActions.BringToFront();
     }
 
     private async void OnClosing(object sender, FormClosingEventArgs e)
@@ -414,7 +666,7 @@ internal sealed class CairnWindow : Form
         if (closing) return;
         e.Cancel = true;
         if (busy) { MessageBox.Show("请等待当前数据操作完成。"); return; }
-        closing = true; retryStartup.Enabled = false;
+        closing = true; SetRecoveryEnabled(false);
         try { await StopRuntime(); }
         catch (Exception error) { MessageBox.Show(error.Message, "Cairn 关闭提示"); }
         Close();

@@ -1,3 +1,4 @@
+import logging
 from collections.abc import Callable
 from datetime import UTC, datetime
 from functools import wraps
@@ -25,7 +26,7 @@ from cairn_api.knowledge.answer_models import (
     ConfiguredAnswerModel,
     selected_answer_model,
 )
-from cairn_api.knowledge.answer_provider import AnswerHistoryTurn
+from cairn_api.knowledge.answer_provider import AnswerHistoryTurn, provider_supports_streaming
 from cairn_api.knowledge.answer_schemas import KnowledgeAnswerParagraph, KnowledgeAnswerResponse
 from cairn_api.knowledge.answer_service import KnowledgeAnswerService, knowledge_changed
 from cairn_api.knowledge.conversation_models import KnowledgeConversation, KnowledgeConversationTurn
@@ -37,11 +38,13 @@ from cairn_api.knowledge.conversation_schemas import (
 )
 from cairn_api.knowledge.models import KnowledgeResource
 from cairn_api.knowledge.schemas import KnowledgeCitation, normalize_search_query
+from cairn_api.knowledge.search_rate_limit import SearchRateLimiter
 from cairn_api.knowledge.source_access import validate_index_source
 from cairn_api.pagination import load_cursor_page, page_by_timestamp
 
 MAX_HISTORY_TURNS = 6
 MAX_HISTORY_CODEPOINTS = 12000
+logger = logging.getLogger(__name__)
 
 
 def conversation_answer_snapshot(answer: KnowledgeAnswerResponse) -> dict[str, object]:
@@ -79,7 +82,12 @@ def safe_knowledge_operation[**P, R](operation: Callable[P, R]) -> Callable[P, R
             return operation(*args, **kwargs)
         except (ApiProblem, *DATABASE_UNAVAILABLE_ERRORS):
             raise
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "Knowledge operation %s failed (%s)",
+                operation.__name__,
+                type(exc).__name__,
+            )
             raise ApiProblem(
                 status_code=500, code="internal_error", message="服务器内部错误"
             ) from None
@@ -107,14 +115,34 @@ class KnowledgeConversationService:
         answer_service: KnowledgeAnswerService | None = None,
         *,
         answer_models: dict[str, ConfiguredAnswerModel] | None = None,
+        user_limit: int = 30,
+        org_limit: int = 300,
+        now: Callable[[], datetime] | None = None,
     ) -> None:
+        if user_limit < 1 or org_limit < 1:
+            raise ValueError("search rate limits must be positive")
         self._session = session
         self._identity = identity
         self._session_token = session_token
         self._audit = audit
         self._answer_service = answer_service
         self._answer_models = answer_models if answer_models is not None else {}
+        self._user_limit = user_limit
+        self._org_limit = org_limit
+        self._now = now or (lambda: datetime.now(UTC))
         self._policy = AuthorizationPolicy(session)
+
+    def _reserve_rate_limit(self, identity: IdentityContextResponse | None = None) -> None:
+        subject = identity or self._identity
+        SearchRateLimiter(
+            self._session,
+            user_limit=self._user_limit,
+            org_limit=self._org_limit,
+        ).reserve(
+            org_id=subject.organization.id,
+            user_id=subject.user.id,
+            now=self._now(),
+        )
 
     def close(self) -> None:
         self._session.close()
@@ -414,6 +442,12 @@ class KnowledgeConversationService:
                 skill_id,
             )
             selected_model = selected_answer_model(self._answer_models, config.model_id)
+            if on_paragraph is not None and not provider_supports_streaming(selected_model.provider):
+                raise ApiProblem(
+                    status_code=503,
+                    code="answer_unavailable",
+                    message="生成式回答暂时不可用",
+                )
             detail = self._detail(identity, row)
             if any(turn.assistant_id != config.id for turn in detail.turns):
                 raise ApiProblem(

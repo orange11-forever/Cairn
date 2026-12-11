@@ -16,6 +16,32 @@ const COMPOSE_FILE = resolve(REPOSITORY_ROOT, "deploy/compose/core.yml");
 const UV = process.platform === "win32" ? "uv.exe" : "uv";
 
 export const MINIO_RELEASE = "RELEASE.2025-10-15T17-29-55Z";
+const REUSE_PROJECT_PATTERN = /^cairn-(?:verify|test)-[a-z0-9-]+$/;
+const REUSE_ENDPOINT_PATTERN = /^http:\/\/127\.0\.0\.1:(\d+)$/;
+
+function resolveReuseTarget(environment) {
+  const projectName = environment.CAIRN_MINIO_SMOKE_PROJECT;
+  const endpoint = environment.CAIRN_MINIO_SMOKE_ENDPOINT;
+  if (!projectName && !endpoint) return null;
+  if (!projectName || !endpoint) {
+    throw new Error(
+      "CAIRN_MINIO_SMOKE_PROJECT and CAIRN_MINIO_SMOKE_ENDPOINT must both be set to reuse a running MinIO container",
+    );
+  }
+  if (!REUSE_PROJECT_PATTERN.test(projectName)) {
+    throw new Error(
+      `CAIRN_MINIO_SMOKE_PROJECT must match ${REUSE_PROJECT_PATTERN.source}`,
+    );
+  }
+  const endpointMatch = REUSE_ENDPOINT_PATTERN.exec(endpoint);
+  const port = endpointMatch === null ? NaN : Number(endpointMatch[1]);
+  if (endpointMatch === null || !Number.isInteger(port) || port < 1 || port > 65_535) {
+    throw new Error(
+      "CAIRN_MINIO_SMOKE_ENDPOINT must match ^http://127.0.0.1:<port>$ with port 1-65535",
+    );
+  }
+  return { projectName, endpoint };
+}
 
 function defaultRunCommand(command, args, options) {
   return execFile(command, args, {
@@ -45,15 +71,16 @@ export async function runMinioSmokeCli({
   smoke = runMinioSmoke,
   log = console.log,
   reportError = console.error,
+  environment = process.env,
 } = {}) {
   try {
-    const dockerCommand = await resolveDocker();
-    await smoke({ dockerCommand });
+    const dockerCommand = await resolveDocker({ env: environment });
+    await smoke({ dockerCommand, environment });
     log(`MinIO smoke passed for ${MINIO_RELEASE}`);
     return 0;
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    if (error instanceof DockerClientNotFoundError) {
+    if (error instanceof DockerClientNotFoundError && environment.CI !== "true") {
       log(`SKIP: MinIO smoke unavailable: ${message}`);
       return 0;
     }
@@ -77,31 +104,37 @@ export async function runMinioSmoke({
   uvCommand = UV,
   runCommand = defaultRunCommand,
 } = {}) {
-  if (!/^cairn-minio-smoke-[a-z0-9-]+$/.test(projectName)) {
+  const reuseTarget = resolveReuseTarget(environment);
+  const effectiveProjectName = reuseTarget ? reuseTarget.projectName : projectName;
+  if (!reuseTarget && !/^cairn-minio-smoke-[a-z0-9-]+$/.test(effectiveProjectName)) {
     throw new Error("MinIO smoke project must match ^cairn-minio-smoke-[a-z0-9-]+$");
   }
 
-  const smokeEnvironment = {
-    ...environment,
-    CAIRN_MINIO_CONSOLE_PORT: "0",
-    CAIRN_MINIO_PORT: "0",
-    CAIRN_OBJECT_STORE_ACCESS_KEY: "cairn-smoke-access",
-    CAIRN_OBJECT_STORE_SECRET_KEY: "cairn-smoke-secret-change-me",
-  };
+  const smokeEnvironment = reuseTarget
+    ? { ...environment }
+    : {
+        ...environment,
+        CAIRN_MINIO_CONSOLE_PORT: "0",
+        CAIRN_MINIO_PORT: "0",
+        CAIRN_OBJECT_STORE_ACCESS_KEY: "cairn-smoke-access",
+        CAIRN_OBJECT_STORE_SECRET_KEY: "cairn-smoke-secret-change-me",
+      };
   const composeEnvironment = dockerEnvironment({
     dockerCommand,
     env: smokeEnvironment,
     platform,
   });
-  const composePrefix = ["compose", "-f", COMPOSE_FILE, "-p", projectName];
+  const composePrefix = ["compose", "-f", COMPOSE_FILE, "-p", effectiveProjectName];
   let failure;
 
   try {
-    await runCommand(
-      dockerCommand,
-      [...composePrefix, "up", "-d", "--build", "--wait", "minio"],
-      { env: composeEnvironment },
-    );
+    if (!reuseTarget) {
+      await runCommand(
+        dockerCommand,
+        [...composePrefix, "up", "-d", "--build", "--wait", "minio"],
+        { env: composeEnvironment },
+      );
+    }
     const version = await runCommand(
       dockerCommand,
       [...composePrefix, "exec", "-T", "minio", "minio", "--version"],
@@ -109,12 +142,15 @@ export async function runMinioSmoke({
     );
     verifyReleaseVersion(version.stdout);
 
-    const publishedPort = await runCommand(
-      dockerCommand,
-      [...composePrefix, "port", "minio", "9000"],
-      { env: composeEnvironment },
-    );
-    const endpoint = `http://127.0.0.1:${parsePublishedPort(publishedPort.stdout)}`;
+    let endpoint = reuseTarget?.endpoint;
+    if (endpoint === undefined) {
+      const publishedPort = await runCommand(
+        dockerCommand,
+        [...composePrefix, "port", "minio", "9000"],
+        { env: composeEnvironment },
+      );
+      endpoint = `http://127.0.0.1:${parsePublishedPort(publishedPort.stdout)}`;
+    }
     await runCommand(
       uvCommand,
       [
@@ -131,19 +167,21 @@ export async function runMinioSmoke({
     failure = error;
   }
 
-  try {
-    await runCommand(
-      dockerCommand,
-      [...composePrefix, "down", "--volumes", "--remove-orphans"],
-      { env: composeEnvironment },
-    );
-  } catch (cleanupError) {
-    if (failure === undefined) throw cleanupError;
-    failure = new Error(
-      `${failure instanceof Error ? failure.message : String(failure)}; ` +
-        `cleanup failed: ${cleanupError instanceof Error ? cleanupError.message : String(cleanupError)}`,
-      { cause: failure },
-    );
+  if (!reuseTarget) {
+    try {
+      await runCommand(
+        dockerCommand,
+        [...composePrefix, "down", "--volumes", "--remove-orphans"],
+        { env: composeEnvironment },
+      );
+    } catch (cleanupError) {
+      if (failure === undefined) throw cleanupError;
+      failure = new Error(
+        `${failure instanceof Error ? failure.message : String(failure)}; ` +
+          `cleanup failed: ${cleanupError instanceof Error ? cleanupError.message : String(cleanupError)}`,
+        { cause: failure },
+      );
+    }
   }
 
   if (failure !== undefined) throw failure;

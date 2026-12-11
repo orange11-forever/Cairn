@@ -14,19 +14,9 @@ import {
   type RemoteTarget,
 } from "../../api/workspace.ts";
 import { useSession } from "../../session/SessionContext.tsx";
+import { deliveryLabels, isSafeGitHubPullUrl } from "./codingMeta.ts";
 
-export const deliveryLabels: Record<NonNullable<CodingRun["delivery"]>["phase"], string> = {
-  uncommitted: "尚未提交",
-  committing: "提交处理中 · 可核对结果",
-  commit_unknown: "提交结果待核对",
-  committed: "已本地提交",
-  pushing: "推送处理中 · 可核对结果",
-  push_unknown: "推送结果待核对",
-  pushed: "已确认推送",
-  creating_pr: "PR 创建处理中 · 可核对结果",
-  pr_unknown: "PR 结果待核对",
-  pr_created: "已有 PR",
-};
+export { deliveryLabels, isSafeGitHubPullUrl } from "./codingMeta.ts";
 
 const UNCERTAIN_PHASES = [
   "committing",
@@ -44,7 +34,7 @@ export function CodingDeliveryPanel({
   run: CodingRun;
   onUpdated: (run: CodingRun) => void;
 }) {
-  const { session } = useSession();
+  const { session, reportSessionError } = useSession();
   const client = useQueryClient();
   const [open, setOpen] = useState(false);
   const [pending, setPending] = useState(false);
@@ -109,6 +99,7 @@ export function CodingDeliveryPanel({
       }
     } catch (failure) {
       if (!signal.aborted) {
+        reportSessionError(failure, signal);
         setError(failure instanceof Error ? failure.message : "操作未完成，请核对状态。");
       }
     } finally {
@@ -142,7 +133,7 @@ export function CodingDeliveryPanel({
             提交 <code>{state.commitSha}</code>
           </p>
         )}
-        {state?.prUrl && (
+        {isSafeGitHubPullUrl(state?.prUrl) && (
           <a
             className="coding-pr-link"
             href={state.prUrl}

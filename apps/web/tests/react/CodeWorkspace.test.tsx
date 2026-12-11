@@ -4,6 +4,7 @@ import userEvent from '@testing-library/user-event';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { afterEach, expect, test, vi } from 'vitest';
 import { SessionProvider } from '../../src/session/SessionContext.tsx';
+import { ArchitectureGraph } from '../../src/components/code/ArchitectureGraph.tsx';
 import { CodeWorkspacePage } from '../../src/pages/CodeWorkspacePage.tsx';
 import { createTestQueryClient, jsonResponse, makeIdentity, stubDesktopWebview } from './helpers.ts';
 // Architecture behavior does not depend on xterm's canvas/media APIs. The real
@@ -37,6 +38,7 @@ test('code workspace explains analysis scope and reveals cited source lines',asy
  const client=mount();
  await userEvent.click(await screen.findByRole('tab',{name:'架构解析'}));
  expect(await screen.findByRole('heading',{name:'mikuOJ'})).toBeVisible();
+ expect(screen.getByRole('link',{name:'配置 Agent 与模型'})).toHaveAttribute('href',`/projects/${projectId}/agents`);
  await userEvent.click(await screen.findByRole('button',{name:'解析项目架构'}));
  expect(await screen.findByText(/Python 程序从 main.py 启动/)).toBeVisible();
  await userEvent.click(screen.getByRole('button',{name:'查看引用 S1：src/main.py'}));
@@ -51,6 +53,74 @@ test('source changes show a recoverable error without stale architecture success
  expect(await screen.findByRole('alert')).toHaveTextContent('代码已变化');
  expect(screen.queryByText(/Python 程序从 main.py 启动/)).not.toBeInTheDocument();
  client.clear();
+});
+
+test('ArchitectureGraph handles missing edge endpoints, duplicate edges, and unknown citations safely', async () => {
+  const malformedGraph = {
+    nodes: [
+      { id: 'entry', label: '程序入口', description: '入口节点', citationIds: ['S1', 'MISSING_SRC'] },
+      { id: 'worker', label: '后台任务', description: '异步任务', citationIds: ['MISSING_ONLY'] },
+    ],
+    edges: [
+      { source: 'entry', target: 'worker', label: '直接调用', basis: 'direct' as const, citationIds: ['S1', 'MISSING_EDGE_SRC'] },
+      { source: 'entry', target: 'worker', label: '推断消息', basis: 'inferred' as const, citationIds: ['S1'] },
+      { source: 'entry', target: 'ghost', label: '悬空边', basis: 'inferred' as const, citationIds: ['S1'] },
+    ],
+  };
+  const onSource = vi.fn();
+  render(<ArchitectureGraph graph={malformedGraph} sources={snapshot.sources} onSource={onSource} />);
+
+  const diagram = screen.getByRole('region', { name: '源码架构节点图' });
+  await userEvent.click(within(diagram).getByRole('button', { name: '查看模块：程序入口' }));
+  expect(within(diagram).getByRole('button', { name: '查看节点依据 S1：src/main.py' })).toBeVisible();
+  expect(within(diagram).queryByText(/MISSING_SRC/)).toBeNull();
+  expect(within(diagram).getByRole('button', { name: '查看关系：程序入口 → 后台任务，直接调用' })).toBeVisible();
+  expect(within(diagram).getByRole('button', { name: '查看关系：程序入口 → 后台任务，推断消息' })).toBeVisible();
+});
+
+test('CodeWorkspacePage skips missing paragraph citation IDs without crashing', async () => {
+  stubDesktopWebview();
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+    const request = input as Request;
+    const path = new URL(request.url).pathname;
+    if (path.endsWith('/architecture') && request.method === 'POST') {
+      return json({
+        generatedAt: '2026-10-31T03:00:00Z',
+        assistantId: null,
+        assistantName: '岑宁',
+        assistantRevision: 0,
+        model: { id: 'default', name: '测试模型', model: 'test', protocol: 'openai-compatible' },
+        status: 'answered',
+        paragraphs: [{ text: '架构摘要', citationIds: ['S_UNKNOWN', 'S1'] }],
+        graph,
+        snapshot,
+      });
+    }
+    if (path.endsWith('/files')) return json({ workspaceId: 'a'.repeat(64), branch: 'main', paths: [] });
+    if (path.endsWith('/changes')) return json({ workspaceId: 'a'.repeat(64), files: [] });
+    if (path.endsWith('/architecture')) return json(snapshot);
+    if (path.endsWith('/assistant-settings')) return json({ id: null, name: '岑宁', instructions: '', enabledSkillIds: [], revision: 0, modelId: null, avatarDataUrl: null });
+    if (path.endsWith('/answer-model')) return json({ configured: true, model: 'test', protocol: 'openai-compatible', defaultModelId: 'default', models: [{ id: 'default', name: '测试模型', model: 'test', protocol: 'openai-compatible' }] });
+    if (path.endsWith('/repository')) return json({ binding: { localPath: 'D:\\code\\mikuOJ', branch: 'master', repository: null, account: null }, gitAvailable: true, repositoryStatus: 'local', message: null });
+    return json(project);
+  }));
+  const client = createTestQueryClient();
+  render(
+    <MemoryRouter initialEntries={[`/projects/${projectId}/code`]}>
+      <QueryClientProvider client={client}>
+        <SessionProvider restoredIdentity={identity}>
+          <Routes>
+            <Route path="/projects/:projectId/code" element={<CodeWorkspacePage />} />
+          </Routes>
+        </SessionProvider>
+      </QueryClientProvider>
+    </MemoryRouter>,
+  );
+  await userEvent.click(await screen.findByRole('tab', { name: '架构解析' }));
+  await userEvent.click(await screen.findByRole('button', { name: '解析项目架构' }));
+  expect(await screen.findByText('架构摘要')).toBeVisible();
+  expect(screen.getByRole('button', { name: '查看引用 S1：src/main.py' })).toBeVisible();
+  client.clear();
 });
 
 test('unlinking the repository hides the old architecture report and source',async()=>{
@@ -109,4 +179,72 @@ test('changing the selected agent invalidates its architecture graph',async()=>{
  await waitFor(()=>expect(screen.queryByRole('region',{name:'源码架构节点图'})).not.toBeInTheDocument());
  expect(screen.queryByText(/Python 程序从 main.py 启动/)).not.toBeInTheDocument();
  client.clear();
+});
+
+test('ArchitectureGraph handles missing edge endpoints, duplicate edges, and unknown citations safely', async () => {
+  const malformedGraph = {
+    nodes: [
+      { id: 'entry', label: '程序入口', description: '入口节点', citationIds: ['S1', 'MISSING_SRC'] },
+      { id: 'worker', label: '后台任务', description: '异步任务', citationIds: ['MISSING_ONLY'] },
+    ],
+    edges: [
+      { source: 'entry', target: 'worker', label: '直接调用', basis: 'direct' as const, citationIds: ['S1', 'MISSING_EDGE_SRC'] },
+      { source: 'entry', target: 'worker', label: '推断消息', basis: 'inferred' as const, citationIds: ['S1'] },
+      { source: 'entry', target: 'ghost', label: '悬空边', basis: 'inferred' as const, citationIds: ['S1'] },
+    ],
+  };
+  const onSource = vi.fn();
+  render(<ArchitectureGraph graph={malformedGraph} sources={snapshot.sources} onSource={onSource} />);
+
+  const diagram = screen.getByRole('region', { name: '源码架构节点图' });
+  await userEvent.click(within(diagram).getByRole('button', { name: '查看模块：程序入口' }));
+  expect(within(diagram).getByRole('button', { name: '查看节点依据 S1：src/main.py' })).toBeVisible();
+  expect(within(diagram).queryByText(/MISSING_SRC/)).toBeNull();
+  expect(within(diagram).getByRole('button', { name: '查看关系：程序入口 → 后台任务，直接调用' })).toBeVisible();
+  expect(within(diagram).getByRole('button', { name: '查看关系：程序入口 → 后台任务，推断消息' })).toBeVisible();
+});
+
+test('CodeWorkspacePage skips missing paragraph citation IDs without crashing', async () => {
+  stubDesktopWebview();
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+    const request = input as Request;
+    const path = new URL(request.url).pathname;
+    if (path.endsWith('/architecture') && request.method === 'POST') {
+      return json({
+        generatedAt: '2026-10-31T03:00:00Z',
+        assistantId: null,
+        assistantName: '岑宁',
+        assistantRevision: 0,
+        model: { id: 'default', name: '测试模型', model: 'test', protocol: 'openai-compatible' },
+        status: 'answered',
+        paragraphs: [{ text: '架构摘要', citationIds: ['S_UNKNOWN', 'S1'] }],
+        graph,
+        snapshot,
+      });
+    }
+    if (path.endsWith('/files')) return json({ workspaceId: 'a'.repeat(64), branch: 'main', paths: [] });
+    if (path.endsWith('/changes')) return json({ workspaceId: 'a'.repeat(64), files: [] });
+    if (path.endsWith('/architecture')) return json(snapshot);
+    if (path.endsWith('/assistant-settings')) return json({ id: null, name: '岑宁', instructions: '', enabledSkillIds: [], revision: 0, modelId: null, avatarDataUrl: null });
+    if (path.endsWith('/answer-model')) return json({ configured: true, model: 'test', protocol: 'openai-compatible', defaultModelId: 'default', models: [{ id: 'default', name: '测试模型', model: 'test', protocol: 'openai-compatible' }] });
+    if (path.endsWith('/repository')) return json({ binding: { localPath: 'D:\\code\\mikuOJ', branch: 'master', repository: null, account: null }, gitAvailable: true, repositoryStatus: 'local', message: null });
+    return json(project);
+  }));
+  const client = createTestQueryClient();
+  render(
+    <MemoryRouter initialEntries={[`/projects/${projectId}/code`]}>
+      <QueryClientProvider client={client}>
+        <SessionProvider restoredIdentity={identity}>
+          <Routes>
+            <Route path="/projects/:projectId/code" element={<CodeWorkspacePage />} />
+          </Routes>
+        </SessionProvider>
+      </QueryClientProvider>
+    </MemoryRouter>,
+  );
+  await userEvent.click(await screen.findByRole('tab', { name: '架构解析' }));
+  await userEvent.click(await screen.findByRole('button', { name: '解析项目架构' }));
+  expect(await screen.findByText('架构摘要')).toBeVisible();
+  expect(screen.getByRole('button', { name: '查看引用 S1：src/main.py' })).toBeVisible();
+  client.clear();
 });

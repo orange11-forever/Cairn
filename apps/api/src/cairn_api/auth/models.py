@@ -48,6 +48,12 @@ class AuthSession(Base):
             ondelete="CASCADE",
         ),
         Index("ix_auth_sessions_org_id_user_id", "org_id", "user_id"),
+        Index("ix_auth_sessions_expires_at", "expires_at"),
+        Index(
+            "ix_auth_sessions_revoked_at",
+            "revoked_at",
+            postgresql_where=text("revoked_at IS NOT NULL"),
+        ),
     )
 
     id: Mapped[UUID] = mapped_column(

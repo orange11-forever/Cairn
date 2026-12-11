@@ -17,14 +17,14 @@
 
 ## 当前交付快照
 
-更新日期：2026-11-24。以下描述当前源码，首发目标为 Windows，macOS/Linux 原生交付后续推进。小规模 DeepSeek 验收已覆盖问答、项目/源码分析、自然语言创建项目与任务、成员分配、编程 Agent 派发和源码架构图；Windows 运行时与浏览器界面已走通真实修改、测试、提交、推送和草稿 PR。验收使用合成样例与获准测试仓库，其他模型及复杂项目效果仍需分别核对。独立智能体对话已通过 Windows 运行时、真实 DeepSeek 和原生窗口验收，覆盖创建项目后管理任务、记录隔离与未知提交结果恢复。本机已完成原始 v0.1.0 安装包到当前本地候选的升级、数据库和旧模型配置迁移及数据保留验收；首次安装、锁定失败恢复、卸载清理旧程序和缓存也已验证。干净 Windows 依赖补装留待后续试装验证。
+更新日期：2026-12-09。以下描述当前源码，首发目标为 Windows，macOS/Linux 原生交付后续推进。小规模 DeepSeek 验收已覆盖问答、项目/源码分析、自然语言创建项目与任务、成员分配、编程 Agent 派发和源码架构图；Windows 运行时与浏览器界面已走通真实修改、测试、提交、推送和草稿 PR。验收使用合成样例与获准测试仓库，其他模型及复杂项目效果仍需分别核对。独立智能体对话已通过 Windows 运行时、真实 DeepSeek 和原生窗口验收，覆盖创建项目后管理任务、记录隔离与未知提交结果恢复。本机已完成原始 v0.1.0 安装包到当前本地候选的升级、数据库和旧模型配置迁移及数据保留验收；首次安装、锁定失败恢复、卸载清理旧程序和缓存也已验证。干净 Windows 依赖补装留待后续试装验证。近期已完成全栈评审加固与优化，涵盖解析器/归档/恢复安全防护、高并发事务锁与数据库索引/HNSW 向量索引、中英文混合检索与切分质量、前端首屏拆包与交互性能、Desktop 严格类型检查及 CI 门禁提速。
 
 | 边界 | 当前状态 |
 |---|---|
-| Web | 统一项目侧栏、任务优先布局、山野路标视觉、登录/开场动画和任务完成进度石堆；支持亮暗主题、减少动态效果与窄屏布局。代码和知识工作区可拖动分隔线、用键盘调节或恢复默认；布局尺寸暂不跨路由/重启保存。查询和变更请求返回 `401 session_invalid` 时，清理本地会话与查询缓存、重置变更缓存并回到登录页。 |
+| Web | 统一项目侧栏、任务优先布局、山野路标视觉、登录/开场动画和任务完成进度石堆；支持亮暗主题、减少动态效果与窄屏布局。提供根与路由错误边界、桌面直传源校验及按需加载的 Monaco 编辑器语言包。代码和知识工作区可拖动分隔线、用键盘调节或恢复默认；布局尺寸暂不跨路由/重启保存。查询和变更请求返回 `401 session_invalid` 时，清理本地会话与查询缓存、重置变更缓存并回到登录页。 |
 | 全文与引用 | Markdown、TXT、飞书文本快照阅读全文；支持标题、列表、代码复制、表格和文末状态。引用绑定版本与片段，定位并高亮对应段落、列表项或表格行，可回到引用；不支持格式保留纯文本引用上下文及授权下载。正文最多原始 1 MiB / 20,000 行，超限不截断；离线隐藏，恢复后手动重新读取。 |
 | 账号 | 邮箱密码直接注册默认开启，创建个人账号与个人空间后显式登录；不验证邮箱归属、不发送邮件，重复邮箱不会覆盖或合并已有账号。GitHub/飞书首次注册、身份绑定和再次登录已完成真实授权验收；飞书前端登录与绑定入口本轮暂时撤下。 |
-| API / SDK | FastAPI 提供身份、项目结构/任务/助手操作、知识问答、SSE、模型/技能与来源契约，以及桌面仓库、编辑器、终端、编程运行和交付接口。生成 SDK 导出 OpenAPI schema、TypeScript 类型与运行时校验器；Web API 适配器对 OpenAPI `date-time` 等响应字段执行校验。 |
+| API / SDK | FastAPI 提供身份、项目结构/任务/助手操作、知识问答、SSE、模型/技能与来源契约，以及桌面仓库、编辑器、终端、编程运行和交付接口；核心高开销接口支持持久化限流，对象存储与外部模型 I/O 与数据库写锁解耦。生成 SDK 导出 OpenAPI schema、TypeScript 类型与运行时校验器；Web API 适配器对 OpenAPI `date-time` 等响应字段执行校验。 |
 | 项目与任务 | 空工作区和已有项目工作区均可创建项目；编辑任务详情、负责人、截止时间、验收标准和前置依赖，管理阶段和里程碑。列表与真实任务节点图共享对象，图按阶段显示状态与前置依赖，节点打开已有详情；修改后同步刷新。修订号防止覆盖更新，冲突保留草稿。 |
 | 项目知识问答 | 基于当前项目授权资料生成私有多轮回答，支持多个个人项目助手、独立模型/技能配置及 Responses 逐段流式输出；模型调用前后重新核验权限与证据，引用可展开上下文并授权下载。支持 Chat Completions、Responses、Claude Messages 和 Gemini GenerateContent 协议；DeepSeek Responses 已通过合成资料的真实调用验收，其他模型仍需部署者验证。 |
 | 项目规划 | 生成阶段、里程碑、任务与依赖建议，调整名称、描述、优先级和验收标准后明确确认，整批创建真实项目对象。重复提交返回原结果，项目或资料变化拒绝过期规划；可查询个人已确认规划并打开真实任务。不预测工期。 |
@@ -36,9 +36,9 @@
 | 桌面代码工作区 | GitHub 身份登录与独立仓库授权、仓库选择/克隆/本地关联、文件树与搜索、Monaco 编辑、多标签草稿和差异审阅；源码架构说明与节点图支持文件引用、方向关系、推断标记及缩放。架构图是限量源码的模型静态解读。 |
 | 编程 Agent | 真实读写文件、执行命令和测试，保留配置快照与本机运行记录；每次任务使用独立分支/worktree，支持同项目及跨项目并行、排队、前置运行、重叠提示和取消。命令逐条确认，验证完成后可本地提交、推送和创建 PR；成果不自动合并。 |
 | 交互终端 | Windows ConPTY/PowerShell，开发环境 Bash PTY；支持中文、ANSI 颜色、Ctrl+C、尺寸调整、切页重连和进程清理。终端作用于项目原目录，Agent 使用独立工作区；均以当前系统用户权限运行，工作目录不是系统安全沙箱。 |
-| Worker | 独立 Worker 已进入知识摄取核心链路；Python Worker 通过 PostgreSQL 持久化任务完成受限归档、解析、切分、Embedding 与原子索引发布。 |
+| Worker | 独立 Worker 已进入知识摄取核心链路；Python Worker 通过 PostgreSQL 持久化任务完成受限归档、解析、切分、Embedding 与原子索引发布，并对 Office/ZIP/PDF 预检安全、中文句读切分与瞬态故障恢复做了加固。 |
 | 飞书单文档连接 | 前端来源入口本轮暂时撤下，剩余接入与验收移入二次开发。已有实现支持管理员在 Web 登记来源并显式确认项目共享，可手动或每 5 分钟至一周同步、查看记录、停用和恢复。快照保存后仍需等待索引 ready；明确的上游撤权/删除在下次检查后隐藏旧内容。完整门禁和响应式浏览器验收已通过；指定测试文档的真实读取、同步、新版索引及项目只读权限已通过隔离副本验收。实际上游撤权/删除仍待验收。 |
-| Windows桌面验证版 | 当前用户安装器、同目录手动更新、保留数据的卸载；运行时管理随包 PostgreSQL/API/文件存储/后台任务，无需 Docker。支持最多20个回答模型、默认模型及独立1024维知识索引配置，凭据由同用户DPAPI保护。缺失系统组件的补装已实现，干净系统联合验收待完成；安装包尚未签名。 |
+| Windows桌面验证版 | 当前用户安装器、同目录手动更新与旧文件清理、保留数据的卸载；运行时管理随包 PostgreSQL（SCRAM-SHA-256 认证）/API/本地文件存储/后台任务，无需 Docker，并具备备份恢复路径与压缩包安全校验。支持最多20个回答模型、默认模型及独立1024维知识索引配置，凭据由同用户DPAPI保护。缺失系统组件的补装已实现，干净系统联合验收待完成；安装包尚未签名。 |
 | 基础设施 | 核心开发链路使用 PostgreSQL 16/pgvector 与 S3 兼容 MinIO；Redis、正式 Compose/Helm 部署和 OpenTelemetry 仍在规划。 |
 | 延后 | 飞书桌面接入及剩余真实验收（二次开发）、布局偏好持久化、成员级产能、长期记忆、跨系统工具编排、其他连接器、签名及自动更新；正式生产部署与其他平台原生交付仍在后续任务。 |
 
@@ -233,7 +233,7 @@ Cookie 会话下的成员 `PATCH` 与 ACL `PUT`/`DELETE` 都要求合法 Origin 
 | 数据与文件 | PostgreSQL、pgvector、Redis、S3/MinIO | PostgreSQL 16/pgvector 与 S3 兼容 MinIO 当前已使用；Redis 规划 |
 | 后台摄取 | Python Worker、PostgreSQL 持久化任务、结构化解析与切分 | 当前已使用 |
 | 工作流与 Agent | Python 编程任务执行器、Git worktree；Temporal、LangGraph | 本机编程执行与队列当前已使用；通用工作流引擎规划 |
-| 模型接入 | OpenAI 兼容 Embedding；LiteLLM Gateway 与 Cairn 模型策略层 | 1024 维 Embedding 当前已使用；完整策略层规划 |
+| 模型接入 | 四协议问答适配器（OpenAI Compatible / Responses / Anthropic / Gemini）、OpenAI 兼容 Embedding；LiteLLM Gateway 与 Cairn 模型策略层 | 四协议问答与 1024 维 Embedding 当前已使用；完整策略层规划 |
 | 实时与可观测 | Transactional Outbox、SSE、OpenTelemetry | Outbox 与有界 SSE 查询当前已使用；OpenTelemetry 规划 |
 | 部署 | Local Web、Docker Compose、Kubernetes/Helm | Docker Compose 当前用于核心开发；正式部署规划 |
 | 测试与工具 | pnpm、Vitest、Testing Library、Playwright；uv、pytest、Ruff、Pyright | 当前已使用 |
@@ -305,7 +305,7 @@ pnpm dev:worker
 
 项目问答需配置前述 `ANSWER_*` 服务端变量；原生注册和第三方登录分别按对应文档配置。仅运行 `pnpm dev:web` 会启动 Web，完整上传、索引和资料读取请使用 `pnpm dev:core`。
 
-从此前版本升级时，先配置目标 `DATABASE_URL` 并执行 `pnpm db:migrate`，再启动服务；当前迁移到 `0024_assistant_avatar`。`0013`–`0015`增加任务编辑与项目结构，`0016`–`0019`增加会话、技能、模型选择和多助手，`0020`保留历史账号流程数据，`0021`保存已确认规划与实体映射，`0022`保存个人已确认助手操作与执行结果，`0023`增加任务工作量与项目统一产能/周日历，`0024`保存个人助手头像。未知工作量保留为空；自然语言创建项目复用已有操作记录表。迁移保留既有数据，可能丢弃已保存业务数据的降级会被拒绝；`dev:core`也会执行升级迁移。
+从此前版本升级时，先配置目标 `DATABASE_URL` 并执行 `pnpm db:migrate`，再启动服务；当前迁移到 `0026_pgvector_hnsw_index`。`0013`–`0015`增加任务编辑与项目结构，`0016`–`0019`增加会话、技能、模型选择和多助手，`0020`保留历史账号流程数据，`0021`保存已确认规划与实体映射，`0022`保存个人已确认助手操作与执行结果，`0023`增加任务工作量与项目统一产能/周日历，`0024`保存个人助手头像，`0025`增加按组织分片的 Outbox 锁与高频查询复合索引，`0026`增加 1024 维 pgvector HNSW 向量索引。未知工作量保留为空；自然语言创建项目复用已有操作记录表。迁移保留既有数据，可能丢弃已保存业务数据的降级会被拒绝；`dev:core`也会执行升级迁移。
 
 - 登录：`http://localhost:5500`
 - 登录后进入 `/projects`；旧 `/documents` 和 `/ask` 书签重定向到项目工作台。
@@ -316,7 +316,7 @@ pnpm dev:worker
 
 若本机 5432 已被其他 PostgreSQL 占用，可让 `CAIRN_POSTGRES_PORT` 与 `DATABASE_URL` 同时改用同一个空闲端口；不要只改其中一项。
 
-生产环境必须使用 HTTPS `APP_URL`/`CORS_ORIGINS`、安全 Cookie，并分别配置至少 32 字节且不能复用的 `CAIRN_CSRF_SECRET` 与 `CAIRN_AUTH_RATE_LIMIT_SECRET`。生产配置会拒绝示例密钥、HTTP Origin 和不安全 Cookie。只有直接连接且受信任的反向代理才能写入转发链；将其网段以逗号分隔配置到 `CAIRN_TRUSTED_PROXY_CIDRS`，并确保代理覆盖客户端提交的 `Forwarded`/`X-Forwarded-*` 请求头。
+生产环境必须使用 HTTPS `APP_URL`/`CORS_ORIGINS`、安全 Cookie，并分别配置至少 32 字节且不能复用的 `CAIRN_CSRF_SECRET` 与 `CAIRN_AUTH_RATE_LIMIT_SECRET`。生产配置会拒绝示例密钥、默认开发 `DATABASE_URL`、默认 `EMBEDDING_API_KEY`、与其他密钥复用的 `CAIRN_SEARCH_AUDIT_SECRET`、HTTP Origin 和不安全 Cookie。只有直接连接且受信任的反向代理才能写入转发链；将其网段以逗号分隔配置到 `CAIRN_TRUSTED_PROXY_CIDRS`，并确保代理覆盖客户端提交的 `Forwarded`/`X-Forwarded-*` 请求头。
 
 ## 当前 API 基线
 
@@ -344,7 +344,7 @@ API 现已提供 PostgreSQL 与对象存储 readiness、登录、会话恢复、
 pnpm auth:cleanup
 ```
 
-该命令分批、幂等删除过期/已撤销会话与失效限流桶，保留有效会话、活动限流窗口和全部审计记录；数据库错误会返回非零退出码。
+该命令分批、幂等删除过期/已撤销会话、登录限流桶与过期的搜索/LLM 限流桶，保留有效会话、活动限流窗口和全部审计记录；数据库错误会返回非零退出码。
 
 ## 质量检查
 
@@ -355,15 +355,18 @@ pnpm build
 pnpm test:worker
 pnpm lint:worker
 pnpm typecheck:worker
+pnpm test:desktop
+pnpm lint:desktop
+pnpm typecheck:desktop
 pnpm verify:core
 pnpm verify
 ```
 
-`pnpm verify:core` 会创建独立 Compose project 和临时 PostgreSQL/MinIO 卷，执行迁移、对象存储与活动 Embedding Profile 初始化、API/Worker 集成测试和 SDK 漂移检查，然后启动本地假 Embedding、API 与 Worker。Chromium 通过真实签名 PUT 上传中英文文本，等待 Worker 发布索引，再验证混合搜索、行号引用上下文和授权下载。最后一段验收继续验证生产构建和 HTTPS 反向代理后的 CORS、Cookie、CSRF 与可信来源 IP。临时证书、进程及 Compose project 会在成功、失败或信号中断后清理；该命令不会接触开发数据库和卷，也不使用外部 Provider 或真实密钥。
+`pnpm verify:core` 会创建独立 Compose project 和临时 PostgreSQL/MinIO 卷，执行迁移、对象存储与活动 Embedding Profile 初始化、复用活动 MinIO 容器的签名对象烟雾测试、API/Worker 集成测试和 SDK 漂移检查，然后启动本地假 Embedding、API 与 Worker。Chromium 通过真实签名 PUT 上传中英文文本，等待 Worker 发布索引，再验证混合搜索、行号引用上下文和授权下载。最后一段验收继续验证生产构建和 HTTPS 反向代理后的 CORS、Cookie、CSRF 与可信来源 IP。临时证书、进程及 Compose project 会在成功、失败或信号中断后清理；该命令不会接触开发数据库和卷，也不使用外部 Provider 或真实密钥。
 
-`pnpm verify` 是完整的跨 package 门禁：它覆盖 OpenAPI 生成 SDK 测试与漂移检查、Web、API、Worker、Ruff、Pyright、发行包构建与最后的真实核心验证。浏览器部分使用生产构建，覆盖登录、刷新恢复、组织显示、注销、兼容路由、360/768/1280 像素布局、亮暗主题、真实项目与项目知识导航、上传、搜索、全文与引用定位、长列表/表格引用、引用上下文、资源重试/删除、长内容换行、触摸目标、无横向溢出和品牌像素契约。Worker package 测试覆盖租约、归档、解析、切分、Embedding 与原子索引语义；真实核心验证覆盖 pgvector、MinIO 签名对象往返、Worker 摄取、项目范围混合搜索和知识 API/SDK 一致性。
+`pnpm verify` 是完整的跨 package 门禁：它覆盖 OpenAPI 生成 SDK 测试与漂移检查、Web、API、Worker、Desktop、Ruff、Pyright、发行包构建与最后的真实核心验证（CI 作业拆分、路径过滤与并行策略见 [CI 门禁说明](docs/ci.md)）。浏览器部分使用生产构建，覆盖登录、刷新恢复、组织显示、注销、兼容路由、360/768/1280 像素布局、亮暗主题、真实项目与项目知识导航、上传、搜索、全文与引用定位、长列表/表格引用、引用上下文、资源重试/删除、长内容换行、触摸目标、无横向溢出和品牌像素契约。Worker package 测试覆盖租约、归档、解析、切分、Embedding 与原子索引语义；真实核心验证覆盖 pgvector、MinIO 签名对象往返、Worker 摄取、项目范围混合搜索和知识 API/SDK 一致性。
 
-也可以使用 `pnpm test:sdk`、`pnpm typecheck:sdk`、`pnpm check:sdk`、`pnpm test:web`、`pnpm test:api`、`pnpm typecheck:web`、`pnpm typecheck:api`、`pnpm test:worker`、`pnpm lint:worker`、`pnpm typecheck:worker`、`pnpm build:web` 和 `pnpm build:api` 分别检查单个 package 或生成契约。
+也可以使用 `pnpm test:sdk`、`pnpm typecheck:sdk`、`pnpm check:sdk`、`pnpm test:web`、`pnpm test:api`、`pnpm typecheck:web`、`pnpm typecheck:api`、`pnpm test:worker`、`pnpm lint:worker`、`pnpm typecheck:worker`、`pnpm test:desktop`、`pnpm lint:desktop`、`pnpm typecheck:desktop`、`pnpm build:web` 和 `pnpm build:api` 分别检查单个 package 或生成契约。
 
 ## 开源许可证
 

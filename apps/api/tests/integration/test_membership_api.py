@@ -1,4 +1,5 @@
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 import pytest
 from cairn_api.audit.models import AuditLog
@@ -410,10 +411,10 @@ def test_null_display_name_uses_email_for_list_and_effective_patch(
 
 
 @pytest.mark.integration
-def test_membership_management_openapi_exposes_only_list_and_role_patch() -> None:
-    from cairn_api.app import create_app
-
-    schema = create_app().openapi()
+def test_membership_management_openapi_exposes_only_list_and_role_patch(
+    default_openapi_schema: dict[str, Any],
+) -> None:
+    schema = default_openapi_schema
     collection = schema["paths"][
         "/api/v1/organizations/{organization_id}/memberships"
     ]

@@ -5,6 +5,7 @@ from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from io import StringIO
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import Mock
 
 import pytest
@@ -73,7 +74,7 @@ def test_upload_cleanup_cli_dispatches_maintenance_command(
     cleanup.assert_called_once_with()
 
 
-@pytest.fixture
+@pytest.fixture(scope="module")
 def client() -> Iterator[TestClient]:
     with TestClient(create_app()) as test_client:
         yield test_client
@@ -207,8 +208,10 @@ def test_openapi_contains_only_approved_paths(client: TestClient) -> None:
     }
 
 
-def test_openapi_search_declares_bounded_csrf_rate_limit_and_embedding_contract() -> None:
-    operation = create_app().openapi()["paths"][
+def test_openapi_search_declares_bounded_csrf_rate_limit_and_embedding_contract(
+    default_openapi_schema: dict[str, Any],
+) -> None:
+    operation = default_openapi_schema["paths"][
         "/api/v1/projects/{project_id}/knowledge/search"
     ]["post"]
     csrf = next(
@@ -229,9 +232,11 @@ def test_openapi_search_declares_bounded_csrf_rate_limit_and_embedding_contract(
     assert response_schema.endswith("/KnowledgeSearchResponse")
 
 
-def test_openapi_answer_declares_strict_single_turn_contract() -> None:
+def test_openapi_answer_declares_strict_single_turn_contract(
+    default_openapi_schema: dict[str, Any],
+) -> None:
     """Break caught: the answer route omits CSRF/errors or drifts from generated schemas."""
-    schema = create_app().openapi()
+    schema = default_openapi_schema
     operation = schema["paths"][
         "/api/v1/projects/{project_id}/knowledge/answers"
     ]["post"]
@@ -252,8 +257,10 @@ def test_openapi_answer_declares_strict_single_turn_contract() -> None:
     ].endswith("/KnowledgeAnswerResponse")
 
 
-def test_openapi_ready_declares_success_and_dependency_failure_contracts() -> None:
-    operation = create_app().openapi()["paths"]["/ready"]["get"]
+def test_openapi_ready_declares_success_and_dependency_failure_contracts(
+    default_openapi_schema: dict[str, Any],
+) -> None:
+    operation = default_openapi_schema["paths"]["/ready"]["get"]
 
     assert set(operation["responses"]) == {"200", "503"}
     assert operation["responses"]["200"]["content"]["application/json"]["schema"][
@@ -267,8 +274,10 @@ def test_openapi_ready_declares_success_and_dependency_failure_contracts() -> No
         assert request_id["schema"] == {"type": "string"}
 
 
-def test_openapi_project_requests_forbid_identity_fields_and_bound_values() -> None:
-    schema = create_app().openapi()
+def test_openapi_project_requests_forbid_identity_fields_and_bound_values(
+    default_openapi_schema: dict[str, Any],
+) -> None:
+    schema = default_openapi_schema
     components = schema["components"]["schemas"]
     request_names = {
         "ProjectCreateRequest",
@@ -315,8 +324,10 @@ def test_openapi_project_requests_forbid_identity_fields_and_bound_values() -> N
         ].endswith("/ErrorBody")
 
 
-def test_openapi_knowledge_uploads_are_json_only_bounded_and_traced() -> None:
-    schema = create_app().openapi()
+def test_openapi_knowledge_uploads_are_json_only_bounded_and_traced(
+    default_openapi_schema: dict[str, Any],
+) -> None:
+    schema = default_openapi_schema
     components = schema["components"]["schemas"]
     request_schema = components["UploadBatchCreateRequest"]
     intent_schema = components["UploadFileIntent"]
@@ -355,8 +366,10 @@ def test_openapi_knowledge_uploads_are_json_only_bounded_and_traced() -> None:
             assert "X-Request-ID" in response["headers"]
 
 
-def test_openapi_knowledge_resource_lifecycle_is_bounded_secured_and_traced() -> None:
-    schema = create_app().openapi()
+def test_openapi_knowledge_resource_lifecycle_is_bounded_secured_and_traced(
+    default_openapi_schema: dict[str, Any],
+) -> None:
+    schema = default_openapi_schema
     paths = schema["paths"]
     resources = paths["/api/v1/projects/{project_id}/knowledge/resources"]["get"]
     detail_path = paths["/api/v1/projects/{project_id}/knowledge/resources/{resource_id}"]
@@ -437,8 +450,10 @@ def test_openapi_knowledge_resource_lifecycle_is_bounded_secured_and_traced() ->
     assert "currentVersion" not in resource_properties
 
 
-def test_openapi_every_knowledge_response_declares_private_no_store() -> None:
-    paths = create_app().openapi()["paths"]
+def test_openapi_every_knowledge_response_declares_private_no_store(
+    default_openapi_schema: dict[str, Any],
+) -> None:
+    paths = default_openapi_schema["paths"]
     for path, path_item in paths.items():
         if "/knowledge/" not in path:
             continue
@@ -452,10 +467,12 @@ def test_openapi_every_knowledge_response_declares_private_no_store() -> None:
                 }
 
 
-def test_openapi_project_events_declares_bounded_sse_read_contract() -> None:
+def test_openapi_project_events_declares_bounded_sse_read_contract(
+    default_openapi_schema: dict[str, Any],
+) -> None:
     # Break caught: generated clients lose the event route, opaque resume parameter,
     # SSE media type, or pre-stream database error envelope.
-    operation = create_app().openapi()["paths"][
+    operation = default_openapi_schema["paths"][
         "/api/v1/projects/{project_id}/events"
     ]["get"]
     parameters = {parameter["name"]: parameter for parameter in operation["parameters"]}
@@ -475,8 +492,10 @@ def test_openapi_project_events_declares_bounded_sse_read_contract() -> None:
     ].endswith("/ErrorBody")
 
 
-def test_openapi_declares_project_acl_write_contracts() -> None:
-    schema = create_app().openapi()
+def test_openapi_declares_project_acl_write_contracts(
+    default_openapi_schema: dict[str, Any],
+) -> None:
+    schema = default_openapi_schema
     path = schema["paths"][
         "/api/v1/projects/{project_id}/acl/{principal_type}/{principal_id}"
     ]
@@ -517,8 +536,10 @@ def test_openapi_declares_project_acl_write_contracts() -> None:
         }
 
 
-def test_openapi_declares_membership_list_and_role_patch_contracts() -> None:
-    schema = create_app().openapi()
+def test_openapi_declares_membership_list_and_role_patch_contracts(
+    default_openapi_schema: dict[str, Any],
+) -> None:
+    schema = default_openapi_schema
     collection = schema["paths"][
         "/api/v1/organizations/{organization_id}/memberships"
     ]
@@ -548,8 +569,10 @@ def test_openapi_declares_membership_list_and_role_patch_contracts() -> None:
     assert parameters["membership_id"]["schema"]["format"] == "uuid"
 
 
-def test_openapi_declares_logout_csrf_header() -> None:
-    operation = create_app().openapi()["paths"]["/api/v1/logout"]["post"]
+def test_openapi_declares_logout_csrf_header(
+    default_openapi_schema: dict[str, Any],
+) -> None:
+    operation = default_openapi_schema["paths"]["/api/v1/logout"]["post"]
 
     assert operation["parameters"] == [
         {
@@ -817,8 +840,9 @@ def test_openapi_auth_and_organization_errors_match_runtime_contracts(
     method: str,
     success_status: str,
     error_statuses: set[str],
+    default_openapi_schema: dict[str, Any],
 ) -> None:
-    schema = create_app().openapi()
+    schema = default_openapi_schema
     responses = schema["paths"][path][method]["responses"]
     assert set(responses) == {success_status} | error_statuses
     for status_code in error_statuses:
@@ -1072,3 +1096,143 @@ def test_unhandled_error_correlates_response_body_header_and_formatted_log(
     assert response.json()["traceId"] == "req-correlated-789"
     assert "request_id=req-correlated-789" in captured.err
     assert "Unhandled API exception" in captured.err
+
+
+@pytest.mark.parametrize("path", ["/api/v1/auth/_test/boom", "/api/v1/desktop/_test/boom"])
+def test_unhandled_500_on_auth_and_desktop_paths_sets_no_store_and_no_referrer(path: str) -> None:
+    app = create_app()
+
+    @app.get(path, include_in_schema=False)
+    def _boom() -> None:  # pyright: ignore[reportUnusedFunction]
+        raise RuntimeError("unexpected failure")
+
+    with TestClient(app, raise_server_exceptions=False) as client:
+        response = client.get(path)
+
+    assert response.status_code == 500
+    assert response.json()["code"] == "internal_error"
+    assert response.headers["cache-control"] == "no-store"
+    assert response.headers["referrer-policy"] == "no-referrer"
+
+
+def test_download_redirect_sets_no_referrer_header_and_openapi_contract(
+    monkeypatch: pytest.MonkeyPatch,
+    default_openapi_schema: dict[str, Any],
+) -> None:
+    from uuid import uuid4
+
+    from cairn_api.auth.dependencies import get_current_identity
+    from cairn_api.auth.schemas import IdentityContextResponse, UserResponse
+    from cairn_api.authorization.types import MembershipRole
+    from cairn_api.db.session import get_db
+    from cairn_api.knowledge.resource_service import KnowledgeResourceService
+    from cairn_api.organizations.schemas import MembershipResponse, OrganizationResponse
+
+    identity = IdentityContextResponse(
+        user=UserResponse(id=uuid4(), email="reader@example.com", display_name="Reader"),
+        organization=OrganizationResponse(id=uuid4(), slug="readers", name="Readers"),
+        membership=MembershipResponse(id=uuid4(), role=MembershipRole.MEMBER),
+        csrf_token="csrf-token",
+    )
+    app = create_app(database=Mock(spec=Database), object_store=Mock(spec=ObjectStore))
+    app.dependency_overrides[get_current_identity] = lambda: identity
+    app.dependency_overrides[get_db] = lambda: Mock()
+    monkeypatch.setattr(
+        KnowledgeResourceService,
+        "create_download",
+        Mock(return_value="https://objects.example/signed-attachment?sig=secret"),
+    )
+
+    with TestClient(app) as client:
+        response = client.get(
+            f"/api/v1/projects/{uuid4()}/knowledge/resources/{uuid4()}/download",
+            follow_redirects=False,
+        )
+
+    assert response.status_code == 307
+    assert response.headers["location"] == "https://objects.example/signed-attachment?sig=secret"
+    assert response.headers["referrer-policy"] == "no-referrer"
+    assert response.headers["cache-control"] == "private, no-store"
+
+    download_headers = default_openapi_schema["paths"][
+        "/api/v1/projects/{project_id}/knowledge/resources/{resource_id}/download"
+    ]["get"]["responses"]["307"]["headers"]
+    assert download_headers["Referrer-Policy"]["schema"] == {
+        "type": "string",
+        "const": "no-referrer",
+    }
+
+
+def test_coding_run_summary_pr_url_matches_delivery_github_pattern(
+    default_openapi_schema: dict[str, Any],
+) -> None:
+    from datetime import UTC, datetime
+    from uuid import uuid4
+
+    from cairn_api.workspace.coding_schemas import CodingRunSummary
+    from pydantic import ValidationError
+
+    base: dict[str, object] = {
+        "id": uuid4(),
+        "projectId": uuid4(),
+        "projectName": "Cairn",
+        "assistantName": "岑宁",
+        "task": "Fix bug",
+        "modelName": "synthetic",
+        "status": "succeeded",
+        "updatedAt": datetime.now(UTC),
+        "progress": "Done",
+        "changedFiles": 1,
+        "dependsOn": None,
+        "deliveryPhase": "pr_created",
+    }
+    valid = CodingRunSummary.model_validate(
+        {**base, "prUrl": "https://github.com/octo/cairn/pull/42"}
+    )
+    assert valid.pr_url == "https://github.com/octo/cairn/pull/42"
+    assert CodingRunSummary.model_validate({**base, "prUrl": None}).pr_url is None
+
+    for unsafe_url in (
+        "javascript:alert(1)",
+        "https://evil.example/octo/cairn/pull/42",
+        "http://github.com/octo/cairn/pull/42",
+        "https://github.com/octo/cairn/issues/42",
+    ):
+        with pytest.raises(ValidationError):
+            CodingRunSummary.model_validate({**base, "prUrl": unsafe_url})
+
+    schemas = default_openapi_schema["components"]["schemas"]
+    summary_pr_url = next(
+        branch
+        for branch in schemas["CodingRunSummary"]["properties"]["prUrl"]["anyOf"]
+        if branch.get("type") == "string"
+    )
+    delivery_pr_url = next(
+        branch
+        for branch in schemas["CodingDeliveryState"]["properties"]["prUrl"]["anyOf"]
+        if branch.get("type") == "string"
+    )
+    assert summary_pr_url["pattern"] == delivery_pr_url["pattern"]
+
+
+@pytest.mark.parametrize("path", ["/api/v1/projects/_test/boom", "/api/v1/tasks/_test/boom"])
+def test_unhandled_project_and_task_exception_logs_class_name_without_private_detail(
+    path: str,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    app = create_app()
+
+    @app.get(path, include_in_schema=False)
+    def _boom() -> None:  # pyright: ignore[reportUnusedFunction]
+        raise ValueError("private user input sentinel")
+
+    with TestClient(app, raise_server_exceptions=False) as client:
+        response = client.get(path, headers={"X-Request-ID": "req-privacy-obs-1"})
+
+    captured = capsys.readouterr()
+    assert response.status_code == 500
+    assert response.json()["code"] == "internal_error"
+    assert "request_id=req-privacy-obs-1" in captured.err
+    assert "Unhandled API exception (ValueError)" in captured.err
+    assert "private user input sentinel" not in captured.err
+    assert "Traceback" not in captured.err

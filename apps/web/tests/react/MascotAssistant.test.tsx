@@ -58,10 +58,28 @@ describe("MascotAssistant", () => {
     const user = userEvent.setup();
     renderAssistant("knowledge");
 
-    await user.click(screen.getByRole("button", { name: "打开岑宁助手" }));
-    expect(screen.getByRole("dialog", { name: "岑宁助手" })).toHaveTextContent("项目知识助手");
+    const trigger = screen.getByRole("button", { name: "打开岑宁助手" });
+    await user.click(trigger);
+    const dialog = screen.getByRole("dialog", { name: "岑宁助手" });
+    expect(dialog).toHaveTextContent("项目知识助手");
+    expect(dialog.contains(document.activeElement)).toBe(true);
 
     await user.click(document.body);
     expect(screen.queryByRole("dialog", { name: "岑宁助手" })).toBeNull();
+  });
+
+  test("moves focus into the dialog on open and restores focus to the trigger when closed via close button", async () => {
+    const user = userEvent.setup();
+    renderAssistant("code");
+
+    const trigger = screen.getByRole("button", { name: "打开岑宁助手" });
+    await user.click(trigger);
+    const dialog = screen.getByRole("dialog", { name: "岑宁助手" });
+    const closeButton = within(dialog).getByRole("button", { name: "关闭岑宁助手" });
+    expect(closeButton).toHaveFocus();
+
+    await user.click(closeButton);
+    expect(screen.queryByRole("dialog", { name: "岑宁助手" })).toBeNull();
+    expect(trigger).toHaveFocus();
   });
 });

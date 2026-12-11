@@ -6,6 +6,7 @@ import json
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -44,6 +45,8 @@ def nsis_text(value: str) -> str:
 
 
 def windows(path: Path) -> str:
+    if sys.platform == "win32":
+        return str(path.resolve())
     return subprocess.check_output(["wslpath", "-w", str(path.resolve())], text=True).strip()
 
 

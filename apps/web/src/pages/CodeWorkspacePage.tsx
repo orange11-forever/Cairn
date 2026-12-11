@@ -23,6 +23,7 @@ import {
   fetchWorkspace,
   type ArchitectureAnalysis,
 } from "../api/workspace.ts";
+import { projectPath } from "../app/projectRoutes.ts";
 import { ArchitectureGraph } from "../components/code/ArchitectureGraph.tsx";
 import { CodingWorkspace } from "../components/code/CodingWorkspace.tsx";
 import { KnowledgeText } from "../components/knowledge/KnowledgeText.tsx";
@@ -384,7 +385,7 @@ function CodeWorkspace({ projectId }: { projectId: string }) {
                   {selectedModel?.name ?? (models.isPending ? "读取模型…" : "未配置可用模型")}
                 </span>
                 <span>只读分析</span>
-                <Link to={`/projects/${projectId}/knowledge`}>
+                <Link to={projectPath(projectId, "agents")}>
                   配置 Agent 与模型
                   <ChevronRight size={13} aria-hidden="true" />
                 </Link>
@@ -441,7 +442,8 @@ function CodeWorkspace({ projectId }: { projectId: string }) {
                           {paragraph.citationIds.map(citation => {
                             const item = result.snapshot.sources.find(
                               file => file.id === citation,
-                            )!;
+                            );
+                            if (!item) return null;
                             return (
                               <button
                                 key={citation}

@@ -4,6 +4,17 @@ import type { components } from "./generated/schema.d.ts";
 type ComponentName = keyof components["schemas"];
 type JsonObject = Record<string, unknown>;
 
+const PATTERN_CACHE = new Map<string, RegExp>();
+
+function compiledPattern(pattern: string): RegExp {
+  let cached = PATTERN_CACHE.get(pattern);
+  if (cached === undefined) {
+    cached = new RegExp(pattern, "u");
+    PATTERN_CACHE.set(pattern, cached);
+  }
+  return cached;
+}
+
 function objectValue(value: unknown): JsonObject | null {
   return typeof value === "object" && value !== null && !Array.isArray(value)
     ? (value as JsonObject)
@@ -75,7 +86,7 @@ function matchesNumberBounds(definition: JsonObject, value: number): boolean {
   );
 }
 
-function matchesSchema(schema: unknown, value: unknown): boolean {
+export function matchesSchema(schema: unknown, value: unknown): boolean {
   const definition = objectValue(schema);
   if (definition === null) return false;
 
@@ -97,10 +108,14 @@ function matchesSchema(schema: unknown, value: unknown): boolean {
     if (!definition.allOf.every((candidate) => matchesSchema(candidate, value))) return false;
     composed = true;
   }
-  if (Array.isArray(definition.enum) && !definition.enum.some((entry) => Object.is(entry, value))) {
-    return false;
+  if (Array.isArray(definition.enum)) {
+    if (!definition.enum.some((entry) => Object.is(entry, value))) return false;
+    composed = true;
   }
-  if ("const" in definition && !Object.is(definition.const, value)) return false;
+  if ("const" in definition) {
+    if (!Object.is(definition.const, value)) return false;
+    composed = true;
+  }
 
   switch (definition.type) {
     case "null":
@@ -120,15 +135,24 @@ function matchesSchema(schema: unknown, value: unknown): boolean {
       if (typeof definition.maxLength === "number" && length > definition.maxLength) {
         return false;
       }
-      if (typeof definition.pattern === "string" && !new RegExp(definition.pattern, "u").test(value)) return false;
+      if (typeof definition.pattern === "string" && !compiledPattern(definition.pattern).test(value)) {
+        return false;
+      }
       return matchesStringFormat(definition.format, value);
     }
-    case "array":
+    case "array": {
+      if (!Array.isArray(value)) return false;
+      if (typeof definition.minItems === "number" && value.length < definition.minItems) {
+        return false;
+      }
+      if (typeof definition.maxItems === "number" && value.length > definition.maxItems) {
+        return false;
+      }
       return (
-        Array.isArray(value) &&
-        (definition.items === undefined ||
-          value.every((entry) => matchesSchema(definition.items, entry)))
+        definition.items === undefined ||
+        value.every((entry) => matchesSchema(definition.items, entry))
       );
+    }
     case "object": {
       const record = objectValue(value);
       if (record === null) return false;
@@ -142,16 +166,25 @@ function matchesSchema(schema: unknown, value: unknown): boolean {
           return false;
         }
       }
-      if (
-        definition.additionalProperties === false &&
-        Object.keys(record).some((name) => !Object.hasOwn(properties, name))
-      ) {
-        return false;
+      const additionalProperties = definition.additionalProperties;
+      if (additionalProperties === false) {
+        if (Object.keys(record).some((name) => !Object.hasOwn(properties, name))) {
+          return false;
+        }
+      } else {
+        const additionalSchema = objectValue(additionalProperties);
+        if (additionalSchema !== null) {
+          for (const [name, entryValue] of Object.entries(record)) {
+            if (!Object.hasOwn(properties, name) && !matchesSchema(additionalSchema, entryValue)) {
+              return false;
+            }
+          }
+        }
       }
       return true;
     }
     default:
-      return composed;
+      return definition.type === undefined && composed;
   }
 }
 

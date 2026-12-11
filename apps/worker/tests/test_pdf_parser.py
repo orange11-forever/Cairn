@@ -625,7 +625,83 @@ def test_pdf_parser_bounds_operator_proxy_before_extraction(
     assert caught.value.code == "parser_failed"
 
 
-@pytest.mark.parametrize("variant", ["shared", "cyclic"])
+def _pdf_with_dag_bomb(*, mode: str) -> bytes:
+    writer = _blank_pdf_writer()
+    page = writer.pages[0]
+    leaf = DecodedStreamObject()
+    leaf.set_data(b"q Q")
+    leaf[NameObject("/Type")] = NameObject("/XObject")
+    leaf[NameObject("/Subtype")] = NameObject("/Form")
+    child_ref = writer._add_object(leaf)  # pyright: ignore[reportPrivateUsage]
+    for _ in range(20):
+        node = DecodedStreamObject()
+        node[NameObject("/Type")] = NameObject("/XObject")
+        node[NameObject("/Subtype")] = NameObject("/Form")
+        if mode == "dict":
+            node.set_data(b"q /A Do /B Do Q")
+            node[NameObject("/Resources")] = DictionaryObject(
+                {
+                    NameObject("/XObject"): DictionaryObject(
+                        {NameObject("/A"): child_ref, NameObject("/B"): child_ref}
+                    )
+                }
+            )
+        else:
+            node.set_data(b"q /Next Do /Next Do Q")
+            node[NameObject("/Resources")] = DictionaryObject(
+                {NameObject("/XObject"): DictionaryObject({NameObject("/Next"): child_ref})}
+            )
+        child_ref = writer._add_object(node)  # pyright: ignore[reportPrivateUsage]
+    page_stream = DecodedStreamObject()
+    page_stream.set_data(b"q /Root Do Q")
+    page[NameObject("/Contents")] = writer._add_object(page_stream)  # pyright: ignore[reportPrivateUsage]
+    page[NameObject("/Resources")] = DictionaryObject(
+        {NameObject("/XObject"): DictionaryObject({NameObject("/Root"): child_ref})}
+    )
+    return _write_pdf(writer)
+
+
+def _multipage_pdf_with_shared_form_xobject() -> bytes:
+    writer = _blank_pdf_writer(2)
+    font = DictionaryObject(
+        {
+            NameObject("/Type"): NameObject("/Font"),
+            NameObject("/Subtype"): NameObject("/Type1"),
+            NameObject("/BaseFont"): NameObject("/Helvetica"),
+        }
+    )
+    font_ref = writer._add_object(font)  # pyright: ignore[reportPrivateUsage]
+    shared_form = DecodedStreamObject()
+    shared_form.set_data(b"BT /F1 12 Tf 72 720 Td (Shared Header) Tj ET")
+    shared_form[NameObject("/Type")] = NameObject("/XObject")
+    shared_form[NameObject("/Subtype")] = NameObject("/Form")
+    shared_form[NameObject("/BBox")] = ArrayObject(
+        [NumberObject(0), NumberObject(0), NumberObject(200), NumberObject(800)]
+    )
+    shared_form[NameObject("/Resources")] = DictionaryObject(
+        {NameObject("/Font"): DictionaryObject({NameObject("/F1"): font_ref})}
+    )
+    shared_form_ref = writer._add_object(shared_form)  # pyright: ignore[reportPrivateUsage]
+
+    for index, label in enumerate(("Page One", "Page Two")):
+        page = writer.pages[index]
+        page_stream = DecodedStreamObject()
+        page_stream.set_data(
+            f"q /SharedForm Do Q BT /F1 12 Tf 72 680 Td ({label}) Tj ET".encode()
+        )
+        page[NameObject("/Contents")] = writer._add_object(page_stream)  # pyright: ignore[reportPrivateUsage]
+        page[NameObject("/Resources")] = DictionaryObject(
+            {
+                NameObject("/Font"): DictionaryObject({NameObject("/F1"): font_ref}),
+                NameObject("/XObject"): DictionaryObject(
+                    {NameObject("/SharedForm"): shared_form_ref}
+                ),
+            }
+        )
+    return _write_pdf(writer)
+
+
+@pytest.mark.parametrize("variant", ["cyclic", "dag-bomb-dict", "dag-bomb-stream"])
 def test_pdf_parser_rejects_repeated_or_cyclic_form_xobjects_before_extraction(
     monkeypatch: pytest.MonkeyPatch,
     variant: str,
@@ -638,12 +714,30 @@ def test_pdf_parser_rejects_repeated_or_cyclic_form_xobjects_before_extraction(
         return "private"
 
     monkeypatch.setattr(PageObject, "extract_text", unexpected_extract)
+    if variant == "cyclic":
+        payload = _pdf_with_forms(cyclic=True)
+    elif variant == "dag-bomb-dict":
+        payload = _pdf_with_dag_bomb(mode="dict")
+    else:
+        payload = _pdf_with_dag_bomb(mode="stream")
     with pytest.raises(WorkerFailure) as caught:
-        PdfParser().parse(
-            BytesIO(_pdf_with_forms(shared=variant == "shared", cyclic=variant == "cyclic"))
-        )
+        PdfParser().parse(BytesIO(payload))
     assert caught.value.code == "parser_failed"
     assert extracted[0] is False
+
+
+def test_pdf_parser_allows_valid_multipage_pdf_sharing_form_xobject() -> None:
+    """Break caught: legitimate shared Form XObjects reused across pages must parse cleanly."""
+    blocks = PdfParser().parse(BytesIO(_multipage_pdf_with_shared_form_xobject()))
+
+    assert len(blocks) == 2
+    assert [block.locator.model_dump()["page"] for block in blocks] == [1, 2]
+    assert "Shared Header" in blocks[0].text and "Page One" in blocks[0].text
+    assert "Shared Header" in blocks[1].text and "Page Two" in blocks[1].text
+
+    with pytest.raises(WorkerFailure) as empty_shared:
+        PdfParser().parse(BytesIO(_pdf_with_forms(shared=True)))
+    assert empty_shared.value.code == "no_extractable_text"
 
 
 def test_pdf_parser_counts_nested_form_xobjects_in_aggregate_limit(

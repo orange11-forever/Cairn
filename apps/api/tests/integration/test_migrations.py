@@ -83,7 +83,11 @@ def test_identity_constraints_and_tenant_indexes(migrated_engine: Engine) -> Non
     for table in ("memberships", "auth_sessions", "audit_logs"):
         for index in inspector.get_indexes(table):
             columns = index["column_names"]
-            if table == "auth_sessions" and columns == ["token_digest"]:
+            if table == "auth_sessions" and columns in (
+                ["token_digest"],
+                ["expires_at"],
+                ["revoked_at"],
+            ):
                 continue
             assert columns and columns[0] == "org_id"
 

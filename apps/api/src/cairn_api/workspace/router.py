@@ -301,11 +301,7 @@ def bind_repository(
     workspace: Workspace,
 ) -> RepositoryBinding:
     AuthorizationPolicy(session).require_project(identity, project_id, ProjectPermission.WRITE)
-    with workspace.lock:
-        if workspace.coding:
-            workspace.coding.require_idle(identity.user.id, project_id)
-        if workspace.terminals:
-            workspace.terminals.require_idle(identity.user.id, project_id)
+    with workspace.binding_guard(identity.user.id, project_id):
         remote = None
         credential = None
         if payload.repository_id is not None:
@@ -348,6 +344,7 @@ def unbind_repository(
 ) -> Response:
     AuthorizationPolicy(session).require_project(identity, project_id, ProjectPermission.WRITE)
     with workspace.lock:
+        workspace.require_binding_idle(identity.user.id, project_id)
         if workspace.coding:
             workspace.coding.require_idle(identity.user.id, project_id)
         if workspace.terminals:

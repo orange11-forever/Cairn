@@ -1,9 +1,10 @@
 import json
+import logging
 import signal
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from http.client import HTTPMessage
+from http.client import HTTPMessage, IncompleteRead, RemoteDisconnected
 from io import BytesIO
 from typing import Any, Self, cast
 from urllib.error import HTTPError, URLError
@@ -24,15 +25,18 @@ from cairn_worker.errors import WorkerFailure
 from cairn_worker.leases import ClaimedJob
 from cairn_worker.runner import (
     REQUIRED_JOB_KINDS,
+    HeartbeatController,
     Runtime,
     WorkerRuntime,
     check_embedding_ready,
+    configure_worker_logging,
     ensure_complete_handlers,
     main,
     run_once,
     validate_worker_id,
 )
 from pydantic import AnyHttpUrl, SecretStr
+from sqlalchemy.exc import OperationalError, SQLAlchemyError
 
 MAX_EMBEDDING_RESPONSE_BYTES = 2 * 1024 * 1024
 
@@ -175,6 +179,8 @@ def test_embedding_readiness_refuses_every_redirect_without_forwarding_authoriza
     "provider_error",
     [
         URLError("token quality-fix-secret-token at https://private.example"),
+        RemoteDisconnected("token quality-fix-secret-token at https://private.example"),
+        IncompleteRead(b"token quality-fix-secret-token private provider response"),
         HTTPError(
             "https://private.example",
             503,
@@ -206,6 +212,8 @@ def test_embedding_readiness_reports_bounded_network_and_http_errors(
     assert "quality-fix-secret-token" not in exposed
     assert "private.example" not in exposed
     assert "private provider response" not in exposed
+    if isinstance(provider_error, HTTPError):
+        assert provider_error.closed
 
 
 @pytest.mark.parametrize(
@@ -700,3 +708,297 @@ def test_paused_indexing_claims_no_index_jobs_but_keeps_archive_handler(
     )
     assert JobKind.INDEX_RESOURCE_VERSION not in captured["job_kinds"]
     assert JobKind.EXPAND_ARCHIVE in captured["job_kinds"]
+
+
+class _CountingStopProbe:
+    def __init__(self, stop_after_waits: int) -> None:
+        self._stop_after_waits = stop_after_waits
+        self.stopped = False
+        self.waits: list[float | None] = []
+
+    def is_set(self) -> bool:
+        return self.stopped
+
+    def set(self) -> None:
+        self.stopped = True
+
+    def wait(self, timeout: float | None = None) -> bool:
+        self.waits.append(timeout)
+        if len(self.waits) >= self._stop_after_waits:
+            self.stopped = True
+        return self.stopped
+
+
+def test_serve_recovers_from_lease_lost_and_continues_polling(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Break caught: losing a lease on one job must not crash the worker daemon."""
+    runtime = _runtime_with_profile(_active_profile(), [])
+    stop = _CountingStopProbe(stop_after_waits=2)
+    calls = 0
+
+    def flaky_run_once() -> bool:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise WorkerFailure("lease_lost", "", retryable=True)
+        return False
+
+    def ignore_signal(_current: signal.Signals, _handler: object) -> signal.Handlers:
+        return signal.SIG_DFL
+
+    monkeypatch.setattr(runtime, "_stop", stop)
+    monkeypatch.setattr(runtime, "run_once", flaky_run_once)
+    monkeypatch.setattr("cairn_worker.runner.signal.signal", ignore_signal)
+
+    with caplog.at_level(logging.WARNING, logger="cairn_worker.runner"):
+        runtime.serve()
+
+    assert calls == 2
+    assert stop.waits == [1.0, 1.0]
+    assert any("lease" in record.getMessage().lower() for record in caplog.records)
+
+
+def test_serve_backs_off_and_recovers_from_transient_database_errors(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Break caught: transient DB hiccups must trigger bounded backoff instead of daemon exit."""
+    runtime = _runtime_with_profile(_active_profile(), [])
+    stop = _CountingStopProbe(stop_after_waits=8)
+    outcomes: list[bool | Exception] = [
+        OperationalError("SELECT 1", {}, Exception("connection reset")),
+        SQLAlchemyError("pool timeout"),
+        OperationalError("SELECT 1", {}, Exception("still recovering")),
+        OperationalError("SELECT 1", {}, Exception("still recovering")),
+        OperationalError("SELECT 1", {}, Exception("still recovering")),
+        OperationalError("SELECT 1", {}, Exception("still recovering")),
+        True,
+        OperationalError("SELECT 1", {}, Exception("new hiccup")),
+        False,
+    ]
+    observed_calls = 0
+
+    def scripted_run_once() -> bool:
+        nonlocal observed_calls
+        observed_calls += 1
+        outcome = outcomes.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    def ignore_signal(_current: signal.Signals, _handler: object) -> signal.Handlers:
+        return signal.SIG_DFL
+
+    monkeypatch.setattr(runtime, "_stop", stop)
+    monkeypatch.setattr(runtime, "run_once", scripted_run_once)
+    monkeypatch.setattr("cairn_worker.runner.signal.signal", ignore_signal)
+
+    with caplog.at_level(logging.WARNING, logger="cairn_worker.runner"):
+        runtime.serve()
+
+    assert observed_calls == 9
+    assert stop.waits == [1.0, 2.0, 4.0, 8.0, 16.0, 30.0, 1.0, 1.0]
+    assert len(caplog.records) == 7
+
+
+def test_serve_propagates_non_lease_lost_worker_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Break caught: serve() must only swallow lease_lost, not arbitrary WorkerFailure codes."""
+    runtime = _runtime_with_profile(_active_profile(), [])
+    stop = _CountingStopProbe(stop_after_waits=1)
+
+    def broken_run_once() -> bool:
+        raise WorkerFailure("parser_failed", "", retryable=False)
+
+    def ignore_signal(_current: signal.Signals, _handler: object) -> signal.Handlers:
+        return signal.SIG_DFL
+
+    monkeypatch.setattr(runtime, "_stop", stop)
+    monkeypatch.setattr(runtime, "run_once", broken_run_once)
+    monkeypatch.setattr("cairn_worker.runner.signal.signal", ignore_signal)
+
+    with pytest.raises(WorkerFailure) as raised:
+        runtime.serve()
+
+    assert raised.value.code == "parser_failed"
+    assert stop.waits == []
+
+
+def test_cli_initializes_worker_logging_level_from_settings() -> None:
+    """Break caught: CLI startup must apply settings.log_level without duplicating handlers."""
+    events: list[str] = []
+    database = _DatabaseProbe([_active_profile()], events)
+    object_store = _ObjectStoreProbe(events)
+
+    def handler(*_: object) -> None:
+        return None
+
+    runtime = WorkerRuntime(
+        settings=Settings(log_level="DEBUG"),
+        database=cast(Database, database),
+        object_store=cast(ObjectStore, object_store),
+        handlers={kind: handler for kind in REQUIRED_JOB_KINDS},
+        worker_id="worker-a:1",
+        embedding_readiness=lambda _settings: events.append("embedding"),
+    )
+    worker_logger = logging.getLogger("cairn_worker")
+    previous_level = worker_logger.level
+    previous_handlers = list(worker_logger.handlers)
+    try:
+        assert main(["preflight"], runtime=runtime) == 0
+        assert worker_logger.level == logging.DEBUG
+        configure_worker_logging("WARNING")
+        assert worker_logger.level == logging.WARNING
+        marked = [
+            item for item in worker_logger.handlers if getattr(item, "_cairn_worker_handler", False)
+        ]
+        assert len(marked) == 1
+    finally:
+        for item in list(worker_logger.handlers):
+            if item not in previous_handlers:
+                worker_logger.removeHandler(item)
+                item.close()
+        worker_logger.setLevel(previous_level)
+
+
+def test_structured_logging_on_unexpected_handler_and_rollback_cleanup_failures(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Break caught: unexpected failures and rollback cleanup errors must log safely."""
+    events: list[str] = []
+    claim = _claim()
+
+    class _CleanupSession(_Session):
+        def __init__(self, event_log: list[str]) -> None:
+            super().__init__(event_log)
+            self.info: dict[str, Any] = {}
+
+    sessions = iter([_CleanupSession(events), _CleanupSession(events), _CleanupSession(events)])
+
+    def claimed(*_: object, **__: object) -> ClaimedJob:
+        return claim
+
+    def broken_handler(session: Any, _claim: ClaimedJob, _heartbeat: object) -> None:
+        def failing_cleanup() -> None:
+            raise OSError("cleanup-secret-token")
+
+        session.info.setdefault("cairn_rollback_cleanup", []).append(failing_cleanup)
+        raise RuntimeError("handler-secret-body")
+
+    def record_failure(*_: object, **__: object) -> bool:
+        return True
+
+    monkeypatch.setattr("cairn_worker.runner.claim_next_job", claimed)
+    monkeypatch.setattr("cairn_worker.runner.fail_job", record_failure)
+
+    with caplog.at_level(logging.WARNING, logger="cairn_worker.runner"):
+        assert run_once(
+            session_factory=lambda: next(sessions),
+            worker_id=claim.lease_owner,
+            handlers={kind: broken_handler for kind in REQUIRED_JOB_KINDS},
+            now=lambda: datetime(2026, 8, 13, tzinfo=UTC),
+            heartbeat_factory=_heartbeat_factory(events),
+        )
+
+    messages = "\n".join(record.getMessage() for record in caplog.records)
+    assert str(claim.job_id) in messages
+    assert str(claim.attempt_id) in messages
+    assert "OSError" in messages
+    assert "RuntimeError" in messages
+    assert "parser_failed" in messages
+    assert "cleanup-secret-token" not in messages
+    assert "handler-secret-body" not in messages
+
+
+def test_heartbeat_renewal_error_logs_structured_warning_without_secret(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Break caught: heartbeat renewal exceptions must log structured diagnostics safely."""
+    claim = _claim()
+
+    def failing_session_factory() -> Any:
+        raise OperationalError("SELECT 1", {}, Exception("db-password-secret"))
+
+    controller = HeartbeatController(
+        failing_session_factory,
+        claim,
+        lambda: datetime(2026, 8, 13, tzinfo=UTC),
+        interval=timedelta(milliseconds=1),
+    )
+
+    with caplog.at_level(logging.WARNING, logger="cairn_worker.runner"):
+        with controller:
+            controller._thread.join(timeout=2)  # pyright: ignore[reportPrivateUsage]
+        with pytest.raises(WorkerFailure) as raised:
+            controller.ensure_owned()
+
+    assert raised.value.code == "database_unavailable"
+    messages = "\n".join(record.getMessage() for record in caplog.records)
+    assert str(claim.job_id) in messages
+    assert str(claim.attempt_id) in messages
+    assert "OperationalError" in messages
+    assert "database_unavailable" in messages
+    assert "db-password-secret" not in messages
+
+
+@pytest.mark.parametrize(
+    ("chunking_config", "index_config", "dimensions"),
+    [
+        ({"maxCodepoints": True, "overlapCodepoints": 0}, {"strategy": "exact", "candidateLimit": 50}, 1024),
+        ({"maxCodepoints": 1800, "overlapCodepoints": False}, {"strategy": "exact", "candidateLimit": 50}, 1024),
+        ({"maxCodepoints": 1800, "overlapCodepoints": 180}, {"strategy": "exact", "candidateLimit": True}, 1024),
+        ({"maxCodepoints": 1800, "overlapCodepoints": 180}, {"strategy": "exact", "candidateLimit": 50}, cast(int, True)),
+    ],
+    ids=("bool-max-codepoints", "bool-overlap", "bool-candidate-limit", "bool-dimensions"),
+)
+def test_preflight_rejects_boolean_integer_fields_in_active_profile(
+    chunking_config: dict[str, object],
+    index_config: dict[str, object],
+    dimensions: int,
+) -> None:
+    """Break caught: bool is a subclass of int and must not satisfy profile integer validation."""
+    profile = EmbeddingProfile(
+        id=uuid4(),
+        org_id=None,
+        provider_key="default",
+        model="text-embedding-v4",
+        dimensions=dimensions,
+        distance_metric="cosine",
+        chunking_config=chunking_config,
+        index_config=index_config,
+        version="default-v1",
+        status=EmbeddingProfileStatus.ACTIVE,
+    )
+    events: list[str] = []
+
+    with pytest.raises(RuntimeError, match="active embedding profile"):
+        _runtime_with_profile(profile, events).preflight()
+
+    assert "embedding" not in events
+
+
+def test_build_runtime_handlers_preserves_registered_archive_handler_without_mutating_globals(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Break caught: build_runtime_handlers must respect registered handlers and not mutate HANDLERS."""
+    custom_called: list[str] = []
+
+    def custom_archive_handler(*_args: object) -> None:
+        custom_called.append("archive")
+
+    registry: dict[JobKind, Any] = {JobKind.EXPAND_ARCHIVE: custom_archive_handler}
+    monkeypatch.setattr(runner_module, "HANDLERS", registry)
+
+    handlers = runner_module.build_runtime_handlers(
+        settings=Settings(),
+        object_store=cast(ObjectStore, object()),
+        session_factory=lambda: _Session([]),
+    )
+
+    assert handlers[JobKind.EXPAND_ARCHIVE] is custom_archive_handler
+    assert set(handlers) == REQUIRED_JOB_KINDS | {JobKind.SYNC_FEISHU_SOURCE}
+    assert set(registry) == {JobKind.EXPAND_ARCHIVE}

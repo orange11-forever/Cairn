@@ -8,7 +8,7 @@ from docx import Document
 from docx.document import Document as DocumentObject
 from docx.oxml.table import CT_Tbl
 from docx.oxml.text.paragraph import CT_P
-from docx.table import Table
+from docx.table import Table, _Cell  # pyright: ignore[reportPrivateUsage]
 from docx.text.paragraph import Paragraph
 from docx.text.run import Run
 
@@ -20,6 +20,19 @@ DOCX_MAX_BODY_ELEMENTS = 100_000
 DOCX_MAX_TABLE_CELLS = 1_000_000
 DOCX_MAX_STYLE_DEPTH = 64
 _HEADING_STYLE = re.compile(r"^Heading\s*([1-9])$", re.IGNORECASE)
+_MC_NAMESPACE = "http://schemas.openxmlformats.org/markup-compatibility/2006"
+_MC_ALTERNATE_CONTENT = f"{{{_MC_NAMESPACE}}}AlternateContent"
+_MC_CHOICE = f"{{{_MC_NAMESPACE}}}Choice"
+_MC_FALLBACK = f"{{{_MC_NAMESPACE}}}Fallback"
+
+
+def _iter_walkable_children(element: Any) -> Iterable[Any]:
+    if element.tag == _MC_ALTERNATE_CONTENT:
+        choices = [child for child in element.iterchildren() if child.tag == _MC_CHOICE]
+        if choices:
+            return (choices[0],)
+        return [child for child in element.iterchildren() if child.tag == _MC_FALLBACK]
+    return cast(Iterable[Any], element.iterchildren())
 
 
 class _TableCell(Protocol):
@@ -72,7 +85,7 @@ def _visible_paragraph_text(paragraph: Paragraph) -> str:
         if local == "r":
             parts.append(_visible_run_text(Run(element, paragraph)))
             return
-        for child in element.iterchildren():
+        for child in _iter_walkable_children(element):
             walk(child)
 
     for child in paragraph_element.iterchildren():
@@ -92,7 +105,7 @@ def _cell_text(cell: _TableCell, work: list[int]) -> str:
         elif isinstance(element, CT_Tbl):
             text = _table_text(Table(element, cast(Any, cell)), work)
         else:
-            for child in element.iterchildren():
+            for child in _iter_walkable_children(element):
                 walk(child)
             return
         if text:
@@ -108,15 +121,16 @@ def _table_text(table: Table, work: list[int]) -> str:
     seen_cells: set[object] = set()
     for row in table.rows:
         cells: list[str] = []
-        for cell in row.cells:
-            identity = cell._tc  # pyright: ignore[reportPrivateUsage]
-            if identity in seen_cells:
+        for tc in cast(Any, row._tr).tc_lst:  # pyright: ignore[reportPrivateUsage]
+            if tc in seen_cells:
                 continue
             if work[0] >= DOCX_MAX_TABLE_CELLS:
                 raise ValueError("DOCX tables exceed parser work limit")
-            seen_cells.add(identity)
+            seen_cells.add(tc)
             work[0] += 1
-            cells.append(_cell_text(cell, work))
+            if tc.vMerge == "continue":
+                continue
+            cells.append(_cell_text(_Cell(tc, table), work))
         if any(cell.strip() for cell in cells):
             rows.append("\t".join(cells))
     return "\n".join(rows)
@@ -223,7 +237,7 @@ class DocxParser(DocumentParser):
             if isinstance(element, CT_P | CT_Tbl):
                 visit(element)
                 return
-            for child in element.iterchildren():
+            for child in _iter_walkable_children(element):
                 walk_blocks(child)
 
         for element in elements:

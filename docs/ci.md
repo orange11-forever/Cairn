@@ -22,8 +22,8 @@ CI 只验证代码，不发布制品、不部署环境，也不需要仓库 Secr
 
 ## 执行环境与权限
 
-工作流使用固定的 `ubuntu-24.04` GitHub-hosted runner，并设置 30 分钟任务硬超时。
-`GITHUB_TOKEN` 只授予 `contents: read`，checkout 不持久化凭据。
+Linux 侧工作流使用固定的 `ubuntu-24.04` GitHub-hosted runner，轻量 Windows 安装脚本测试使用 `windows-latest` runner；所有 job 均设置不超过 30 分钟的硬超时（`changes` / `verify` 为 5 分钟、`windows` 为 10 分钟、`static` / `web` / `python` 为 15 分钟、`core` 为 30 分钟）。
+`GITHUB_TOKEN` 仅在工作流顶层授予 `contents: read`，禁止 job 级权限覆盖，所有 checkout 均设置 `persist-credentials: false`。
 
 工具链与仓库声明保持一致：
 
@@ -31,25 +31,30 @@ CI 只验证代码，不发布制品、不部署环境，也不需要仓库 Secr
 - pnpm 10.34.5，由根 `package.json` 的 `packageManager` 字段约束；
 - Python 3.12；
 - uv 与仓库根 `uv.lock`；
-- Docker Compose、OpenSSL 和 Playwright Chromium。
+- Docker Compose、OpenSSL 和 Playwright Chromium（仅 `core`）；
+- Windows PowerShell（仅 `windows`，无需安装 Python、Node.js 或 Docker）。
 
 第三方及 GitHub 官方 Action 固定到审核过的完整提交 SHA，并在行尾标注对应版本，避免可变标签在
 不修改仓库的情况下改变 CI 行为。版本升级应作为独立依赖维护提交处理。
 
-## 并行验证与汇总门禁
+## 变更范围检测、并行验证与汇总门禁
 
-工作流将 `pnpm verify` 覆盖的 13 项检查拆分为 4 个并行 job，由最终汇总 job `verify`（`CI / Full verification`）统一把关：
+工作流通过前置 `changes` 门禁结合并行 job 覆盖完整验证范围，并由最终汇总 job `verify`（`CI / Full verification`）统一把关：
 
-1. `static`：并行执行 `test:sdk`、`typecheck:sdk`、`check:sdk`、`typecheck:web`、`lint:api`、`typecheck:api`、`lint:worker`、`typecheck:worker` 及 `build:api`；
-2. `web`：执行 `pnpm test:web`（Node 契约测试与 Vitest React 组件测试）；
-3. `python`：仅安装 Python 依赖，并行执行 `test:api` 与 `test:worker` 单元测试；
-4. `core`：安装 Playwright Chromium 后执行 `pnpm verify:core`（PostgreSQL 16 集成、MinIO 冒烟、生产构建、Chromium 与认证代理验证）；
-5. `verify`（`Full verification`）：通过 `needs: [static, web, python, core]` 汇总全部结果，继续作为 `main` 分支唯一的 required status check。
+1. `changes`（`Detect changed scopes`）：以 `fetch-depth: 2` 拉取提交历史并输出 `core` 与 `windows` 两个布尔范围。对 `push` 到 `main` 或无法解析 `HEAD^1` 的场景默认输出 `core=true`、`windows=true`；对 `pull_request`，检查 `HEAD^1..HEAD` 变更路径：
+   - 只要存在不匹配 `^(docs/.*|.*\.md|LICENSE|\.gitignore)$` 的变更，就启用 `core=true`；纯文档/Markdown/License/`.gitignore` PR 跳过重型 Docker + Chromium 的 `core` job，但仍完整运行 `static`、`web`（含文档与治理契约测试）和 `python`；
+   - 只要存在匹配 `^(apps/desktop/|\.github/workflows/ci\.yml$)` 的变更，就启用 `windows=true`；
+2. `static`：并行执行 `test:sdk`、`typecheck:sdk`、`check:sdk`、`typecheck:web`、`lint:api`、`typecheck:api`、`lint:worker`、`typecheck:worker`、`lint:desktop`、`typecheck:desktop` 及 `build:api`；
+3. `web`：仅安装 pnpm 与 Node.js 依赖（不安装 Python 或 uv），通过 `CAIRN_VERIFY_SKIP_SDK=1` 跳过已由 `static` 覆盖的 Python OpenAPI 漂移子测试，执行 `pnpm test:web`（Node 契约与治理测试、Vitest React 组件测试）；
+4. `python`：仅安装 Python 与 uv 依赖，通过 `python3 scripts/run-python-tests.py` 为每个套件分配隔离的临时 `cache_dir` 与 `--basetemp`，并行执行 API（`apps/api/tests`）、Worker（`apps/worker/tests`）、Desktop 非集成（`apps/desktop/tests -m "not integration"`）与 `scripts/tests` 四个单元测试套件；
+5. `core`：依赖 `changes`，仅在 `needs.changes.outputs.core == 'true'` 时执行；通过 `CAIRN_VERIFY_SKIP_SDK=1` 避免重复执行已由 `static` 覆盖的 `check:sdk`，安装 Playwright Chromium 后执行 `pnpm verify:core`（PostgreSQL 16 集成、复用同一验证 MinIO 容器的 MinIO 版本与对象冒烟、生产构建、Chromium 与认证代理验证）；
+6. `windows`（`Windows installer scripts`）：依赖 `changes`，仅在 `needs.changes.outputs.windows == 'true'` 时在 `windows-latest` 上直接运行 `apps/desktop/tests/windows_owned_files.ps1` 与 `apps/desktop/tests/windows_prerequisites.ps1`；
+7. `verify`（`Full verification`）：配置 `needs: [changes, static, web, python, core, windows]` 与 `if: always()`，显式断言 `changes`、`static`、`web`、`python` 全部为 `success`，且 `core`、`windows` 要么为 `success`、要么在其对应 `changes` 输出为 `false` 时合法 `skipped`；任何失败、取消或异常跳过都会使汇总门禁失败，继续作为 `main` 分支唯一的 required status check。
 
 缓存只保存包管理器下载内容，不缓存 `node_modules`、`.venv`、构建产物、数据库卷或浏览器结果。
 锁文件变化自然使相应缓存失效。
 
-本地执行 `pnpm verify` 时，`scripts/run-tasks.mjs` 同样按静态检查、单元测试/打包、`verify:core` 分阶段并行调度，保持与 CI 相同的完整验证范围。
+本地执行 `pnpm verify` 时，`scripts/run-tasks.mjs` 同样按静态检查、单元测试/打包、`verify:core` 分阶段并行调度，保持与 CI 相同的完整验证范围；本地 `pnpm verify:core` 默认仍执行 `check:sdk` 并复用当前验证栈的 MinIO 容器，而独立运行 `node scripts/minio-smoke.mjs` 仍保持隔离启停行为。
 
 ## 失败与清理
 
@@ -72,7 +77,7 @@ GitHub-hosted 临时 runner 被整体销毁，因此不会污染后续运行。
 
 本个人项目采用零审批 Pull Request：功能分支完成本地验证后推送，创建面向 `main` 的 PR，不要求 approving review，但必须等待 `CI / Full verification` 成功。通过后使用 squash merge，并删除已合并的远端功能分支。
 
-本地提交前仍按[代码审查规范](review.md)依次完成规格审查和质量审查；这两类审查用于提高缺陷发现率，不增加 GitHub required approval，也不替代唯一的 `pnpm verify` 自动化门禁。
+本地提交前按[代码审查规范](review.md)根据改动风险执行自查（默认 `self-review`），高风险改动按需增加一次合并检查需求与质量的独立审查（`combined`），不设固定的“规格审查→质量审查”双轮顺序；代码审查不增加 GitHub required approval，也不替代唯一的 `pnpm verify` 自动化门禁。
 
 仓库规则禁止直接推送 `main`，禁止强制推送和删除 `main`，不得配置持久 bypass。仓库所有者也遵循同一条 CI 门禁；临时排障不能通过关闭 TLS 校验、强推或绕过 required check 完成。
 

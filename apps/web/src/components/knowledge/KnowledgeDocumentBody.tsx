@@ -1,26 +1,33 @@
-import { createElement, useState, type HTMLAttributes } from "react";
+import { createElement, memo, useMemo, useState, type HTMLAttributes, type ReactElement } from "react";
 import Markdown, { type Components, type ExtraProps } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { Check, Copy } from "lucide-react";
 import type { KnowledgeContent } from "../../api/knowledgeContent.ts";
 
 type Highlight = KnowledgeContent["highlight"];
+type HighlightRange = { lineStart: number; lineEnd: number } | null;
 type PositionedProps = HTMLAttributes<HTMLElement> & ExtraProps;
 const CITATION_BLOCKS = new Set(["h1", "h2", "h3", "h4", "h5", "h6", "p", "li", "tr", "pre", "blockquote"]);
+const POSITIONED_TAGS = ["h1", "h2", "h3", "h4", "h5", "h6", "p", "li", "ul", "ol", "blockquote", "table", "tr", "td", "th", "pre"] as const;
+const REMARK_PLUGINS = [remarkGfm];
 
-function overlaps(node: ExtraProps["node"], highlight: NonNullable<Highlight>): boolean {
+function transformMarkdownUrl(url: string): string {
+  return /^(https?:\/\/|mailto:|#)/i.test(url) ? url : "";
+}
+
+function overlaps(node: ExtraProps["node"], highlight: NonNullable<HighlightRange>): boolean {
   const start = node?.position?.start.line;
   const end = node?.position?.end.line;
   return start !== undefined && end !== undefined && start <= highlight.lineEnd && end >= highlight.lineStart;
 }
 
-function containsCitedBlock(node: NonNullable<ExtraProps["node"]>, highlight: NonNullable<Highlight>): boolean {
+function containsCitedBlock(node: NonNullable<ExtraProps["node"]>, highlight: NonNullable<HighlightRange>): boolean {
   return node.children.some(child => child.type === "element" && (
     (CITATION_BLOCKS.has(child.tagName) && overlaps(child, highlight)) || containsCitedBlock(child, highlight)
   ));
 }
 
-function position(node: ExtraProps["node"], highlight: Highlight) {
+function position(node: ExtraProps["node"], highlight: HighlightRange) {
   const start = node?.position?.start.line;
   const end = node?.position?.end.line;
   return {
@@ -47,9 +54,35 @@ function Code({ code, language }: { code: string; language: string }) {
   </>;
 }
 
-export function KnowledgeDocumentBody({ content, format, highlight }: {
+export const KnowledgeDocumentBody = memo(function KnowledgeDocumentBody({ content, format, highlight }: {
   content: string; format: KnowledgeContent["format"]; highlight: Highlight;
 }) {
+  const highlightStart = highlight?.lineStart ?? null;
+  const highlightEnd = highlight?.lineEnd ?? null;
+  const components = useMemo<Components | null>(() => {
+    if (format === "text") return null;
+    const range: HighlightRange = highlightStart !== null && highlightEnd !== null
+      ? { lineStart: highlightStart, lineEnd: highlightEnd }
+      : null;
+    const map: Components = {};
+    const positioned: Record<string, (props: PositionedProps) => ReactElement> = {};
+    for (const tag of POSITIONED_TAGS) {
+      positioned[tag] = ({ node, children, ...props }: PositionedProps) =>
+        createElement(tag, { ...props, ...position(node, range) }, children);
+    }
+    Object.assign(map, positioned);
+    map.img = ({ alt }) => <span className="knowledge-document-media">{alt ? `图片：${alt}（预览不加载）` : "图片（预览不加载）"}</span>;
+    map.a = ({ href, children }) => href ?
+      <a href={href} target="_blank" rel="noopener noreferrer">{children}</a> : <span>{children}</span>;
+    map.code = ({ node, children, className }) => {
+      if (node?.position?.start.line !== node?.position?.end.line || className !== undefined) {
+        return <Code code={String(children)} language={className?.replace("language-", "") ?? ""} />;
+      }
+      return <code>{children}</code>;
+    };
+    return map;
+  }, [format, highlightStart, highlightEnd]);
+
   if (format === "text") {
     const lines = content.split("\n");
     return <pre className="knowledge-document-text">{lines.map((line, index) =>
@@ -57,24 +90,8 @@ export function KnowledgeDocumentBody({ content, format, highlight }: {
         data-citation-hit={highlight !== null && index + 1 >= highlight.lineStart && index + 1 <= highlight.lineEnd ? "true" : undefined}>
         {line}{index < lines.length - 1 ? "\n" : ""}</span>)}</pre>;
   }
-  const components: Components = {};
-  const positioned: Record<string, (props: PositionedProps) => React.ReactElement> = {};
-  for (const tag of ["h1", "h2", "h3", "h4", "h5", "h6", "p", "li", "ul", "ol", "blockquote", "table", "tr", "td", "th", "pre"]) {
-    positioned[tag] = ({ node, children, ...props }: PositionedProps) =>
-      createElement(tag, { ...props, ...position(node, highlight) }, children);
-  }
-  Object.assign(components, positioned);
-  components.img = ({ alt }) => <span className="knowledge-document-media">{alt ? `图片：${alt}（预览不加载）` : "图片（预览不加载）"}</span>;
-  components.a = ({ href, children }) => href ?
-    <a href={href} target="_blank" rel="noopener noreferrer">{children}</a> : <span>{children}</span>;
-  components.code = ({ node, children, className }) => {
-    if (node?.position?.start.line !== node?.position?.end.line || className !== undefined) {
-      return <Code code={String(children)} language={className?.replace("language-", "") ?? ""} />;
-    }
-    return <code>{children}</code>;
-  };
   return <div className="knowledge-document-markdown"><Markdown
-    remarkPlugins={[remarkGfm]} components={components} skipHtml
-    urlTransform={(url) => /^(https?:\/\/|mailto:|#)/i.test(url) ? url : ""}
+    remarkPlugins={REMARK_PLUGINS} components={components ?? undefined} skipHtml
+    urlTransform={transformMarkdownUrl}
   >{content}</Markdown></div>;
-}
+});

@@ -11,15 +11,17 @@ const NODE_HEIGHT = 84;
 // node never changes its column, so cycles and disconnected modules remain visible.
 function layout(graph: Graph) {
   const levels = new Map<string, number>();
+  const nodeIds = new Set(graph.nodes.map(node => node.id));
   const roots = graph.nodes.filter(node => !graph.edges.some(edge => edge.target === node.id));
   function walk(ids: string[]) {
     const queue = [...ids];
     ids.forEach(id => levels.set(id, 0));
     for (let i = 0; i < queue.length; i++) {
       const id = queue[i]!;
+      const currentLevel = levels.get(id) ?? 0;
       for (const edge of graph.edges.filter(edge => edge.source === id)) {
-        if (!levels.has(edge.target)) {
-          levels.set(edge.target, levels.get(id)! + 1);
+        if (nodeIds.has(edge.target) && !levels.has(edge.target)) {
+          levels.set(edge.target, currentLevel + 1);
           queue.push(edge.target);
         }
       }
@@ -29,7 +31,7 @@ function layout(graph: Graph) {
   for (const node of graph.nodes) if (!levels.has(node.id)) walk([node.id]);
   const rows = new Map<number, number>();
   const nodes = graph.nodes.map(node => {
-    const level = levels.get(node.id)!;
+    const level = levels.get(node.id) ?? 0;
     const row = rows.get(level) ?? 0;
     rows.set(level, row + 1);
     return { ...node, x: 32 + level * 300, y: 64 + row * 156 };
@@ -47,7 +49,7 @@ export function ArchitectureGraph({ graph, sources, onSource }: {
   const drawing = useMemo(() => layout(graph), [graph]);
   const node = selection?.kind === 'node' ? graph.nodes.find(item => item.id === selection.id) : undefined;
   const edge = selection?.kind === 'edge' ? graph.edges[selection.index] : undefined;
-  const nodeName = (id: string) => graph.nodes.find(item => item.id === id)!.label;
+  const nodeName = (id: string) => graph.nodes.find(item => item.id === id)?.label ?? id;
   const evidence = node?.citationIds ?? edge?.citationIds ?? [];
   return <section className="architecture-graph" aria-label="源码架构节点图">
     <div className="architecture-graph-heading">
@@ -65,8 +67,9 @@ export function ArchitectureGraph({ graph, sources, onSource }: {
           <svg width={drawing.width} height={drawing.height} className="architecture-graph-lines" role="group" aria-label="模块之间的关系">
             <defs><marker id={arrowId} viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" /></marker></defs>
             {graph.edges.map((item, index) => {
-              const from = drawing.nodes.find(value => value.id === item.source)!;
-              const to = drawing.nodes.find(value => value.id === item.target)!;
+              const from = drawing.nodes.find(value => value.id === item.source);
+              const to = drawing.nodes.find(value => value.id === item.target);
+              if (!from || !to) return null;
               const forward = to.x > from.x;
               let path: string, labelX: number, labelY: number;
               if (forward) {
@@ -85,7 +88,7 @@ export function ArchitectureGraph({ graph, sources, onSource }: {
                 labelX = (x1 + x2) / 2; labelY = top - 2;
               }
               const active = edge === item || node?.id === item.source || node?.id === item.target;
-              return <g key={`${item.source}:${item.target}`} className="architecture-graph-edge" data-active={active} data-basis={item.basis}
+              return <g key={`${item.source}:${item.target}:${item.basis}:${index}`} className="architecture-graph-edge" data-active={active} data-basis={item.basis}
                 role="button" tabIndex={0} aria-label={`查看关系：${nodeName(item.source)} → ${nodeName(item.target)}，${item.label}`} aria-pressed={edge === item} onClick={() => setSelection({ kind: 'edge', index })} onKeyDown={event => {
                   if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); setSelection({ kind: 'edge', index }); }
                 }}>
@@ -106,7 +109,7 @@ export function ArchitectureGraph({ graph, sources, onSource }: {
     {node || edge ? <section className="architecture-graph-detail" aria-label={node ? '所选架构模块' : '所选架构关系'}>
       <div className="architecture-graph-detail-title"><h4>{node?.label ?? `${nodeName(edge!.source)} → ${nodeName(edge!.target)}`}</h4>{edge && <span>{edge.basis === 'direct' ? '源码依据 · 模型标注' : 'Agent 推断 · 待核对'}</span>}</div>
       <p>{node?.description ?? edge?.label}</p>
-      <div className="code-citations">{evidence.map(id => { const source = sources.find(item => item.id === id)!; return <button key={id} type="button" aria-label={`查看${node ? '节点' : '关系'}依据 ${id}：${source.path}`} onClick={() => onSource(id)}><FileCode2 size={12} aria-hidden="true" />{source.path}<span>L{source.startLine}–{source.endLine}</span></button>; })}</div>
+      <div className="code-citations">{evidence.map(id => { const source = sources.find(item => item.id === id); if (!source) return null; return <button key={id} type="button" aria-label={`查看${node ? '节点' : '关系'}依据 ${id}：${source.path}`} onClick={() => onSource(id)}><FileCode2 size={12} aria-hidden="true" />{source.path}<span>L{source.startLine}–{source.endLine}</span></button>; })}</div>
       {node && <ul className="architecture-graph-related">{graph.edges.map((item, index) => item.source === node.id || item.target === node.id ? <li key={index}><button type="button" onClick={() => setSelection({ kind: 'edge', index })}>{nodeName(item.source)}<ArrowRight size={13} aria-hidden="true" />{nodeName(item.target)}<span>{item.label}{item.basis === 'inferred' ? ' · 推断' : ''}</span></button></li> : null)}</ul>}
     </section> : <p className="architecture-graph-hint">选择一个模块或关系，查看职责、方向和源码依据。画布可滚动、缩放，键盘 Tab 可逐项选择。</p>}
     {graph.edges.length === 0 && <p className="architecture-graph-hint">当前片段尚不足以确认模块之间的关系，因此未生成连线。</p>}

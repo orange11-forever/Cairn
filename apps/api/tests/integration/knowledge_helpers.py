@@ -5,6 +5,7 @@ from io import BytesIO
 from typing import BinaryIO
 from uuid import UUID, uuid4
 
+import pytest
 from cairn_api.app import create_app
 from cairn_api.authorization.models import ResourceAclEntry
 from cairn_api.db.session import Database
@@ -15,6 +16,7 @@ from cairn_api.knowledge.object_store import (
     ObjectStore,
     PresignedPut,
 )
+from cairn_api.knowledge.search_rate_limit import SearchRateLimiter
 from cairn_api.knowledge.search_service import SearchEmbeddingClient
 from cairn_api.projects.models import Project
 from cairn_api.settings import Settings
@@ -180,9 +182,30 @@ def knowledge_client(
         yield client
 
 
+def pin_search_rate_limit_clock(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    fixed_now: datetime = datetime(2026, 8, 21, 8, 12, 20, tzinfo=UTC),
+) -> None:
+    original_reserve = SearchRateLimiter.reserve
+
+    def reserve_at_fixed_now(
+        self: SearchRateLimiter,
+        *,
+        org_id: UUID,
+        user_id: UUID,
+        now: datetime,
+    ) -> None:
+        del now
+        original_reserve(self, org_id=org_id, user_id=user_id, now=fixed_now)
+
+    monkeypatch.setattr(SearchRateLimiter, "reserve", reserve_at_fixed_now)
+
+
 __all__ = [
     "MemoryObjectStore",
     "knowledge_client",
     "knowledge_settings",
+    "pin_search_rate_limit_clock",
     "seed_project",
 ]

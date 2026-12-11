@@ -3,10 +3,11 @@
 import ctypes
 import json
 import os
+import sys
 import tempfile
 from ctypes import wintypes
 from pathlib import Path
-from typing import Literal
+from typing import Literal, Self, cast
 
 from cairn_api.settings import AnswerModelSettings
 from pydantic import (
@@ -39,13 +40,13 @@ class ModelConnection(BaseModel):
 
     @field_validator("api_key", mode="before")
     @classmethod
-    def key_has_no_controls(cls, value):
+    def key_has_no_controls(cls, value: object) -> object:
         if isinstance(value, str) and any(character in value for character in "\r\n\x00"):
             raise ValueError("API Key cannot contain control characters")
         return value
 
     @model_validator(mode="after")
-    def valid_connection(self):
+    def valid_connection(self) -> Self:
         AnswerModelSettings(
             id="desktop",
             name="Desktop",
@@ -58,8 +59,17 @@ class ModelConnection(BaseModel):
 
 
 class EmbeddingConnection(ModelConnection):
-    protocol: Literal["openai-compatible"] = "openai-compatible"
+    protocol: Literal["openai-compatible", "openai-responses", "anthropic", "gemini"] = (
+        "openai-compatible"
+    )
     dimensions: Literal[1024] = 1024
+
+    @field_validator("protocol")
+    @classmethod
+    def embedding_protocol_only(cls, value: str) -> str:
+        if value != "openai-compatible":
+            raise ValueError("embedding protocol must be openai-compatible")
+        return value
 
 
 class LegacyDesktopModels(BaseModel):
@@ -79,17 +89,21 @@ class AnswerConnection(ModelConnection):
         return AnswerModelSettings.valid_model_text(value)
 
 
+def _empty_answer_models() -> list[AnswerConnection]:
+    return []
+
+
 class DesktopModels(BaseModel):
     model_config = ConfigDict(extra="forbid", populate_by_name=True, hide_input_in_errors=True)
     version: Literal[2] = 2
     answer_models: list[AnswerConnection] = Field(
-        default_factory=list, alias="answerModels", max_length=20
+        default_factory=_empty_answer_models, alias="answerModels", max_length=20
     )
     default_model_id: str | None = Field(default=None, alias="defaultModelId")
     embedding: EmbeddingConnection | None = None
 
     @model_validator(mode="after")
-    def valid_catalog(self):
+    def valid_catalog(self) -> Self:
         ids = [item.id for item in self.answer_models]
         if len(ids) != len(set(ids)):
             raise ValueError("answer model IDs must be unique")
@@ -101,7 +115,7 @@ class DesktopModels(BaseModel):
 
 
 def _crypt(data: bytes, *, decrypt: bool) -> bytes:
-    if os.name != "nt":
+    if sys.platform != "win32" or os.name != "nt":
         raise ModelSettingsError("模型凭据加密仅支持当前Windows用户。")
 
     class Blob(ctypes.Structure):
@@ -181,18 +195,23 @@ def load_models(directory: Path) -> DesktopModels:
     try:
         if path.stat().st_size > MAX_MODEL_FILE_BYTES:
             raise ModelSettingsError("模型配置文件过大，请明确清除后重新配置。")
-        value = json.loads(unprotect_bytes(path.read_bytes()))
-        if isinstance(value, dict) and value.get("version", 1) == 1:
+        value: object = json.loads(unprotect_bytes(path.read_bytes()))
+        if isinstance(value, dict) and cast(dict[object, object], value).get("version", 1) == 1:
             old = LegacyDesktopModels.model_validate(value)
             return DesktopModels(
-                answer_models=[]
+                answerModels=[]
                 if old.answer is None
                 else [
                     AnswerConnection(
-                        **old.answer.model_dump(), id="default", name=old.answer.model[:80]
+                        id="default",
+                        name=old.answer.model[:80],
+                        baseUrl=old.answer.base_url,
+                        model=old.answer.model,
+                        apiKey=old.answer.api_key,
+                        protocol=old.answer.protocol,
                     )
                 ],
-                default_model_id="default" if old.answer else None,
+                defaultModelId="default" if old.answer else None,
                 embedding=old.embedding,
             )
         return DesktopModels.model_validate(value)
@@ -203,31 +222,35 @@ def load_models(directory: Path) -> DesktopModels:
 def prepare_model_update(directory: Path, payload: object) -> DesktopModels:
     if not isinstance(payload, dict):
         raise ModelSettingsError("模型配置必须是JSON对象。")
-    if payload == {"clearAll": True} and type(payload.get("clearAll")) is bool:
+    payload_map = cast(dict[object, object], payload)
+    if payload_map == {"clearAll": True} and type(payload_map.get("clearAll")) is bool:
         return DesktopModels()
-    if set(payload) != {"answerModels", "defaultModelId", "embedding"}:
+    if set(payload_map) != {"answerModels", "defaultModelId", "embedding"}:
         raise ModelSettingsError("模型配置必须提供answerModels、defaultModelId与embedding。")
     previous = load_models(directory)
-    values = dict(payload)
+    values: dict[object, object] = dict(payload_map)
 
-    def retain_key(value, old):
+    def retain_key(value: object, old: ModelConnection | None) -> object:
         if isinstance(value, dict):
-            value = dict(value)
-            if value.get("apiKey") == "" and old is not None:
-                value["apiKey"] = old.api_key.get_secret_value()
+            copied = dict(cast(dict[object, object], value))
+            if copied.get("apiKey") == "" and old is not None:
+                copied["apiKey"] = old.api_key.get_secret_value()
+            return copied
         return value
 
     old_models = {model.id: model for model in previous.answer_models}
-    if isinstance(values["answerModels"], list):
-        values["answerModels"] = [
-            retain_key(
-                value,
-                old_models.get(value.get("id"))
-                if isinstance(value, dict) and isinstance(value.get("id"), str)
-                else None,
-            )
-            for value in values["answerModels"]
-        ]
+    raw_answers = values["answerModels"]
+    if isinstance(raw_answers, list):
+        retained_answers: list[object] = []
+        for entry in cast(list[object], raw_answers):
+            if isinstance(entry, dict):
+                entry_map = cast(dict[object, object], entry)
+                entry_id = entry_map.get("id")
+                matched_old = old_models.get(entry_id) if isinstance(entry_id, str) else None
+                retained_answers.append(retain_key(entry_map, matched_old))
+            else:
+                retained_answers.append(entry)
+        values["answerModels"] = retained_answers
     values["embedding"] = retain_key(values["embedding"], previous.embedding)
     try:
         return DesktopModels.model_validate(values)
@@ -236,7 +259,7 @@ def prepare_model_update(directory: Path, payload: object) -> DesktopModels:
 
 
 def save_models(directory: Path, models: DesktopModels) -> None:
-    def private_connection(connection):
+    def private_connection(connection: ModelConnection | None) -> dict[str, object] | None:
         return (
             None
             if connection is None
@@ -246,7 +269,7 @@ def save_models(directory: Path, models: DesktopModels) -> None:
             }
         )
 
-    values = {
+    values: dict[str, object] = {
         "version": 2,
         "answerModels": [private_connection(item) for item in models.answer_models],
         "defaultModelId": models.default_model_id,
@@ -257,7 +280,7 @@ def save_models(directory: Path, models: DesktopModels) -> None:
         raise ModelSettingsError(
             "模型配置加密后超过保存上限，原配置未修改；请缩短服务地址或API Key。"
         )
-    temporary = None
+    temporary: Path | None = None
     try:
         with tempfile.NamedTemporaryFile(
             dir=directory, prefix=".model-settings-", delete=False
@@ -274,18 +297,17 @@ def save_models(directory: Path, models: DesktopModels) -> None:
             temporary.unlink(missing_ok=True)
 
 
-def public_status(models: DesktopModels) -> dict:
-    def safe_connection(connection):
-        return (
-            None
-            if connection is None
-            else {
-                key: value
-                for key, value in connection.model_dump(mode="json", by_alias=True).items()
-                if key != "apiKey"
-            }
-            | {"hasKey": bool(connection.api_key.get_secret_value())}
-        )
+def public_status(models: DesktopModels) -> dict[str, object]:
+    def safe_connection(connection: ModelConnection | None) -> dict[str, object] | None:
+        if connection is None:
+            return None
+        dumped: dict[str, object] = {
+            key: value
+            for key, value in connection.model_dump(mode="json", by_alias=True).items()
+            if key != "apiKey"
+        }
+        dumped["hasKey"] = bool(connection.api_key.get_secret_value())
+        return dumped
 
     return {
         "corrupt": False,
@@ -296,7 +318,7 @@ def public_status(models: DesktopModels) -> dict:
     }
 
 
-def model_status(directory: Path) -> dict:
+def model_status(directory: Path) -> dict[str, object]:
     try:
         return public_status(load_models(directory))
     except ModelSettingsError:

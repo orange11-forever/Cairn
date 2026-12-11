@@ -16,6 +16,13 @@ from cairn_worker.parsers.office_safety import validate_opc_package
 PPTX_MAX_SLIDES = MAX_PARSED_BLOCKS // 2
 PPTX_MAX_SHAPE_AND_CELL_WORK = 1_000_000
 _TRUTHY_XML = {"1", "true", "on", "yes"}
+_DIRECT_CNVPR_XPATH = (
+    "./p:nvGrpSpPr/p:cNvPr"
+    " | ./p:nvSpPr/p:cNvPr"
+    " | ./p:nvPicPr/p:cNvPr"
+    " | ./p:nvGraphicFramePr/p:cNvPr"
+    " | ./p:nvCxnSpPr/p:cNvPr"
+)
 
 
 class _TextShape(Protocol):
@@ -29,7 +36,7 @@ class _TableShape(Protocol):
 
 
 def _xml_hidden(element: object) -> bool:
-    candidates = cast(Any, element).xpath(".//p:cNvPr")
+    candidates = cast(Any, element).xpath(_DIRECT_CNVPR_XPATH)
     if not candidates:
         return False
     value = candidates[0].get("hidden")

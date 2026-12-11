@@ -1,5 +1,6 @@
 import hashlib
 import hmac
+import logging
 from collections.abc import Callable
 from typing import cast
 from uuid import UUID
@@ -26,6 +27,7 @@ from cairn_api.knowledge.answer_provider import (
     GuidedAnswerProvider,
     ProviderParagraph,
     StreamingAnswerProvider,
+    provider_supports_streaming,
 )
 from cairn_api.knowledge.answer_schemas import (
     KnowledgeAnswerCitation,
@@ -35,6 +37,8 @@ from cairn_api.knowledge.answer_schemas import (
 from cairn_api.knowledge.models import KnowledgeResource
 from cairn_api.knowledge.schemas import KnowledgeCitation, normalize_search_query
 from cairn_api.knowledge.search_service import KnowledgeSearchService
+
+logger = logging.getLogger(__name__)
 
 
 def knowledge_changed() -> ApiProblem:
@@ -100,14 +104,24 @@ class KnowledgeAnswerService:
             raise
         except DATABASE_UNAVAILABLE_ERRORS:
             raise
-        except (AnswerProviderUnavailable, AnswerProviderInvalidResponse):
+        except (AnswerProviderUnavailable, AnswerProviderInvalidResponse) as exc:
+            logger.warning(
+                "Knowledge operation answer failed (%s)",
+                type(exc).__name__,
+                extra={"request_id": audit.trace_id},
+            )
             raise ApiProblem(
                 status_code=503,
                 code="answer_unavailable",
                 message="生成式回答暂时不可用",
             ) from None
         # This trust boundary must discard provider/driver exception text and parameters.
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "Knowledge operation answer failed (%s)",
+                type(exc).__name__,
+                extra={"request_id": audit.trace_id},
+            )
             raise ApiProblem(
                 status_code=500, code="internal_error", message="服务器内部错误"
             ) from None
@@ -132,6 +146,8 @@ class KnowledgeAnswerService:
         question = normalize_search_query(question)
         if not 3 <= len(question) <= 500:
             raise ApiProblem(status_code=422, code="validation_error", message="请求参数无效")
+        if on_paragraph is not None and not provider_supports_streaming(provider):
+            raise AnswerProviderUnavailable()
         search = self._search_service.search(
             identity=identity,
             project_id=project_id,

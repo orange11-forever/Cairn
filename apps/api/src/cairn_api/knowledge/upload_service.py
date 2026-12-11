@@ -231,6 +231,40 @@ class KnowledgeUploadService:
         audit: RequestAuditContext,
     ) -> UploadCompleteResponse:
         org_id = identity.organization.id
+        with self._session.begin():
+            self._policy.require_project(
+                identity,
+                project_id,
+                ProjectPermission.WRITE,
+            )
+            preflight = repository.get_upload(
+                self._session,
+                org_id=org_id,
+                project_id=project_id,
+                upload_id=upload_id,
+            )
+            if preflight is None:
+                raise _not_found()
+            if preflight.upload.completed_at is not None:
+                return self._completion_response(preflight)
+            if preflight.upload.abandoned_at is not None:
+                raise _completion_problem(preflight.item.error_code or "upload_expired")
+            expired_early = self._now() >= preflight.upload.expires_at
+            object_key = preflight.upload.object_key
+
+        object_stat: ObjectStat | None = None
+        stat_problem: ApiProblem | None = None
+        if not expired_early:
+            try:
+                object_stat = self._object_store.stat(object_key=object_key)
+            except ObjectNotFound:
+                stat_problem = _completion_problem("upload_object_missing")
+            except ObjectStoreUnavailable:
+                raise _object_store_unavailable() from None
+
+        # Sessions use expire_on_commit=False, so expire preflight ORM rows before
+        # re-reading under FOR UPDATE to observe concurrent completions/mutations.
+        self._session.expire_all()
         problem: ApiProblem | None = None
         response: UploadCompleteResponse | None = None
         with self._session.begin():
@@ -258,17 +292,13 @@ class KnowledgeUploadService:
             now = self._now()
             if now >= upload.expires_at:
                 problem = _completion_problem("upload_expired")
+            elif stat_problem is not None:
+                problem = stat_problem
             else:
-                try:
-                    object_stat = self._object_store.stat(object_key=upload.object_key)
-                except ObjectNotFound:
-                    problem = _completion_problem("upload_object_missing")
-                except ObjectStoreUnavailable:
-                    raise _object_store_unavailable() from None
-                else:
-                    mismatch = self._object_mismatch(record, object_stat)
-                    if mismatch is not None:
-                        problem = _completion_problem(mismatch)
+                assert object_stat is not None
+                mismatch = self._object_mismatch(record, object_stat)
+                if mismatch is not None:
+                    problem = _completion_problem(mismatch)
 
             if problem is not None:
                 self._record_failure(

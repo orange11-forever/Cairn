@@ -1,9 +1,12 @@
 import runpy
+import shutil
+import sys
 from pathlib import Path
 
 import pytest
 
 TOOL = Path(__file__).resolve().parents[1] / "tools/build_installer.py"
+NSI = Path(__file__).resolve().parents[1] / "windows/Cairn.nsi"
 
 
 def bundle_at(directory):
@@ -41,6 +44,10 @@ def bundle_at(directory):
     return directory
 
 
+@pytest.mark.skipif(
+    sys.platform != "win32" and shutil.which("wslpath") is None,
+    reason="requires Windows PowerShell or WSL",
+)
 def test_generated_uninstall_only_names_owned_files_and_nonrecursive_directories(tmp_path):
     tool = runpy.run_path(str(TOOL))
     bundle = bundle_at(tmp_path / "bundle")
@@ -109,3 +116,20 @@ def test_payload_rejects_non_ascii_program_names_for_shared_ownership_hashes(tmp
     (bundle / "app/配置.py").write_text("user-data-does-not-belong-in-the-program-payload")
     with pytest.raises(ValueError, match="program paths must be ASCII"):
         tool["generate_payload"](bundle, tmp_path / "generated")
+
+
+def test_nsis_script_cleans_owned_obsolete_files_on_upgrade_and_uninstall():
+    script = NSI.read_text(encoding="utf-8")
+    install_section = script.split('Section "Cairn"', 1)[1].split("SectionEnd", 1)[0]
+    uninstall_section = script.split('Section "Uninstall"', 1)[1].split("SectionEnd", 1)[0]
+    assert 'IfFileExists "$INSTDIR\\.cairn-owned.ini"' in install_section
+    assert 'File "owned_files.ps1"' in install_section
+    assert 'File "payload-manifest.json"' in install_section
+    assert (
+        install_section.index("owned_files.ps1")
+        < install_section.index('!include "payload-install.nsh"')
+    )
+    assert 'File "owned_files.ps1"' in uninstall_section
+    assert 'File "payload-manifest.json"' in uninstall_section
+    assert "RMDir /r" not in script
+    assert 'Delete "$INSTDIR\\*' not in script

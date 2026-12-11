@@ -38,9 +38,22 @@ export function MascotAssistant({
   const panelId = useId();
   const rootRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
+  const panelRef = useRef<HTMLElement>(null);
+  const closeRef = useRef<HTMLButtonElement>(null);
+  const wasOpenRef = useRef(false);
   const copy = PAGE_COPY[page];
   const { pathname } = useLocation();
   useEffect(() => { setOpen(false); }, [pathname]);
+
+  useEffect(() => {
+    const wasOpen = wasOpenRef.current;
+    wasOpenRef.current = open;
+    if (open && !wasOpen) {
+      (closeRef.current ?? panelRef.current)?.focus();
+    } else if (!open && wasOpen) {
+      triggerRef.current?.focus();
+    }
+  }, [open]);
 
   useEffect(() => {
     if (!open) return;
@@ -51,7 +64,6 @@ export function MascotAssistant({
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key !== "Escape") return;
       setOpen(false);
-      triggerRef.current?.focus();
     };
 
     document.addEventListener("pointerdown", handlePointerDown);
@@ -64,7 +76,6 @@ export function MascotAssistant({
 
   const closePanel = () => {
     setOpen(false);
-    triggerRef.current?.focus();
   };
 
   return (
@@ -88,7 +99,9 @@ export function MascotAssistant({
           className="mascot-assistant-panel"
           data-workspace={children ? "true" : undefined}
           id={panelId}
+          ref={panelRef}
           role="dialog"
+          tabIndex={-1}
           onClick={event => { if ((event.target as Element).closest("a[href]")) closePanel(); }}
         >
           <div className="mascot-assistant-heading">
@@ -100,6 +113,7 @@ export function MascotAssistant({
               aria-label="关闭岑宁助手"
               className="icon-button mascot-assistant-close"
               onClick={closePanel}
+              ref={closeRef}
               type="button"
             >
               <X aria-hidden="true" size={18} strokeWidth={1.8} />

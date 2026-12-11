@@ -29,6 +29,23 @@ def test_retry_delay_uses_the_four_exact_automatic_backoffs() -> None:
     ]
 
 
+def test_retry_delay_clamps_out_of_range_attempts_and_rejects_nonpositive() -> None:
+    """Break caught: jobs with max_attempts > 5 must clamp to the max backoff, not crash."""
+    failure = WorkerFailure("embedding_unavailable", "provider unavailable", retryable=True)
+    longer = WorkerFailure(
+        "embedding_unavailable",
+        "provider unavailable",
+        retryable=True,
+        retry_after=timedelta(minutes=20),
+    )
+
+    assert retry_delay(5, failure) == timedelta(minutes=10)
+    assert retry_delay(12, failure) == timedelta(minutes=10)
+    assert retry_delay(6, longer) == timedelta(minutes=20)
+    with pytest.raises(ValueError, match="positive"):
+        retry_delay(0, failure)
+
+
 def test_retry_after_only_extends_the_automatic_backoff() -> None:
     """Break caught: a shorter provider Retry-After must never weaken local backoff."""
     short = WorkerFailure(
@@ -75,6 +92,7 @@ def test_retry_delay_preserves_a_multi_day_provider_contract_exactly() -> None:
         "unsupported_media_type",
         "upload_checksum_mismatch",
         "upload_media_type_mismatch",
+        "upload_size_mismatch",
     ],
 )
 def test_permanent_ingestion_codes_never_retry(code: str) -> None:

@@ -1,7 +1,15 @@
 import { MascotFigure } from "../MascotFigure.tsx";
 
+function isSafeAvatarDataUrl(value: string | null | undefined): value is string {
+  return typeof value === "string" && value.startsWith("data:image/png;base64,");
+}
+
 export function AssistantAvatar({ name, avatarDataUrl }: { name: string; avatarDataUrl?: string | null }) {
-  return avatarDataUrl ? <img className="assistant-avatar" src={avatarDataUrl} alt={`${name}的头像`} width={44} height={44} /> : <MascotFigure variant="avatar" label={name} />;
+  return isSafeAvatarDataUrl(avatarDataUrl) ? (
+    <img className="assistant-avatar" src={avatarDataUrl} alt={`${name}的头像`} width={44} height={44} />
+  ) : (
+    <MascotFigure variant="avatar" label={name} />
+  );
 }
 
 export async function readAssistantAvatar(file: File): Promise<string> {

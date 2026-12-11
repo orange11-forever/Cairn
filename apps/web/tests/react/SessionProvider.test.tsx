@@ -323,3 +323,126 @@ test("failed login preparation blocks anonymous sign-in and offers restore retry
   expect(screen.getByText("无法准备登录")).toBeInTheDocument();
   expect(screen.queryByText("anonymous")).not.toBeInTheDocument();
 });
+
+test("a new session established before expireSession settles is not clobbered", async () => {
+  const queryClient = createAppQueryClient();
+  const nextIdentity: IdentityContext = {
+    ...IDENTITY,
+    user: {
+      id: "00000000-0000-4000-8000-000000001002",
+      email: "next@cairn.dev",
+      displayName: "新用户",
+    },
+    membership: {
+      id: "00000000-0000-4000-8000-000000003002",
+      role: "member",
+    },
+    csrfToken: "csrf-next",
+  };
+  let finishCancel!: () => void;
+  vi.spyOn(queryClient, "cancelQueries").mockImplementation(
+    () => new Promise<void>((resolve) => { finishCancel = resolve; }),
+  );
+  const observedSignals: AbortSignal[] = [];
+
+  function Harness() {
+    const { status, session, establishSession } = useSession();
+    const location = useLocation();
+    if (session && observedSignals.at(-1) !== session.signal) observedSignals.push(session.signal);
+    return (
+      <>
+        <button
+          type="button"
+          onClick={() => {
+            establishSession(nextIdentity);
+            queryClient.setQueryData(["next-session-data"], "keep-me");
+          }}
+        >
+          establish next
+        </button>
+        <output data-testid="race-status">{status}</output>
+        <output data-testid="race-user">{session?.user.id ?? "none"}</output>
+        <output data-testid="race-path">{location.pathname}</output>
+      </>
+    );
+  }
+
+  const user = userEvent.setup();
+  render(
+    <QueryClientProvider client={queryClient}>
+      <MemoryRouter initialEntries={["/projects"]}>
+        <SessionProvider
+          restoredIdentity={IDENTITY}
+          sessionApi={{ restore: async () => IDENTITY, logout: async () => undefined }}
+        >
+          <Harness />
+        </SessionProvider>
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+
+  await expect(
+    queryClient.fetchQuery({
+      queryKey: ["trigger-expiry"],
+      queryFn: async () => {
+        throw new ApiError("http", "会话已过期", { status: 401, code: "session_invalid" });
+      },
+    }),
+  ).rejects.toMatchObject({ status: 401, code: "session_invalid" });
+  await waitFor(() => expect(finishCancel).toBeDefined());
+
+  await user.click(screen.getByRole("button", { name: "establish next" }));
+  finishCancel();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+
+  expect(screen.getByTestId("race-status")).toHaveTextContent("authenticated");
+  expect(screen.getByTestId("race-user")).toHaveTextContent(nextIdentity.user.id);
+  expect(screen.getByTestId("race-path")).toHaveTextContent("/projects");
+  expect(observedSignals.at(-1)?.aborted).toBe(false);
+  expect(queryClient.getQueryData(["next-session-data"])).toBe("keep-me");
+});
+
+test("logout clears local session cleanly when server responds with 401 session_invalid", async () => {
+  const queryClient = createAppQueryClient();
+  queryClient.setQueryData(PRIVATE_PROJECT_KEY, { items: [{ name: "私有项目" }], nextCursor: null });
+
+  function Harness() {
+    const { status, session, logout, logoutError } = useSession();
+    const location = useLocation();
+    return (
+      <>
+        <button type="button" onClick={() => void logout()}>logout</button>
+        <output data-testid="logout-status">{status}</output>
+        <output data-testid="logout-user">{session?.user.email ?? "none"}</output>
+        <output data-testid="logout-error">{logoutError?.message ?? "no-error"}</output>
+        <output data-testid="logout-path">{location.pathname}</output>
+      </>
+    );
+  }
+
+  const user = userEvent.setup();
+  render(
+    <QueryClientProvider client={queryClient}>
+      <MemoryRouter initialEntries={["/projects"]}>
+        <SessionProvider
+          restoredIdentity={IDENTITY}
+          sessionApi={{
+            restore: async () => IDENTITY,
+            logout: async () => {
+              throw new ApiError("http", "会话已过期", { status: 401, code: "session_invalid" });
+            },
+          }}
+        >
+          <Harness />
+        </SessionProvider>
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+
+  await user.click(screen.getByRole("button", { name: "logout" }));
+  await waitFor(() => expect(screen.getByTestId("logout-path")).toHaveTextContent("/login"));
+  expect(screen.getByTestId("logout-status")).toHaveTextContent("anonymous");
+  expect(screen.getByTestId("logout-user")).toHaveTextContent("none");
+  expect(screen.getByTestId("logout-error")).toHaveTextContent("no-error");
+  expect(queryClient.getQueryData(PRIVATE_PROJECT_KEY)).toBeUndefined();
+});

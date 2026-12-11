@@ -2,7 +2,9 @@ from dataclasses import dataclass
 from typing import cast
 from uuid import UUID
 
-from sqlalchemy import case, func, or_, select
+from pgvector.sqlalchemy import Vector
+from sqlalchemy import and_, case, func, literal_column, or_, select
+from sqlalchemy import cast as sql_cast
 from sqlalchemy.orm import Session
 from sqlalchemy.sql import Select
 from sqlalchemy.sql.elements import ColumnElement
@@ -19,6 +21,9 @@ from cairn_api.knowledge.models import (
 from cairn_api.knowledge.source_access import source_access_filter
 
 SEARCH_CANDIDATE_LIMIT = 50
+HNSW_INDEXED_DIMENSIONS = 1024
+MAX_LEXICAL_SUBSTRING_TOKENS = 6
+MIN_LEXICAL_SUBSTRING_TOKEN_LENGTH = 2
 
 
 @dataclass(frozen=True)
@@ -92,6 +97,25 @@ def lexical_statement(
     fts_score = func.ts_rank_cd(KnowledgeChunk.search_vector, ts_query)
     trigram_score = func.similarity(KnowledgeChunk.normalized_text, query)
     score = (fts_score + trigram_score).label("search_score")
+    lexical_match_clauses: list[ColumnElement[bool]] = [
+        KnowledgeChunk.search_vector.op("@@")(ts_query),
+        KnowledgeChunk.normalized_text.op("%")(query),
+        KnowledgeChunk.normalized_text.contains(query, autoescape=True),
+    ]
+    tokens = [
+        token
+        for token in dict.fromkeys(query.split())
+        if len(token) >= MIN_LEXICAL_SUBSTRING_TOKEN_LENGTH
+    ][:MAX_LEXICAL_SUBSTRING_TOKENS]
+    if len(tokens) >= 2:
+        lexical_match_clauses.append(
+            and_(
+                *(
+                    KnowledgeChunk.normalized_text.contains(token, autoescape=True)
+                    for token in tokens
+                )
+            )
+        )
     return (
         select(KnowledgeChunk.id, score)
         .select_from(KnowledgeChunk)
@@ -114,11 +138,7 @@ def lexical_statement(
                 project_id=project_id,
                 access_filter=access_filter,
             ),
-            or_(
-                KnowledgeChunk.search_vector.op("@@")(ts_query),
-                KnowledgeChunk.normalized_text.op("%")(query),
-                KnowledgeChunk.normalized_text.contains(query, autoescape=True),
-            ),
+            or_(*lexical_match_clauses),
         )
         .order_by(score.desc(), KnowledgeChunk.id)
         .limit(candidate_limit)
@@ -156,7 +176,21 @@ def vector_statement(
     access_filter: ColumnElement[bool],
     candidate_limit: int = SEARCH_CANDIDATE_LIMIT,
 ) -> Select[tuple[UUID, float]]:
-    distance = ChunkEmbedding.embedding.cosine_distance(query_vector).label("distance")
+    vector_predicates: list[ColumnElement[bool]] = [
+        ChunkEmbedding.embedding_profile_id == embedding_profile_id,
+        ChunkEmbedding.embedding_profile_scope_org_id == embedding_profile_scope_org_id,
+    ]
+    if len(query_vector) == HNSW_INDEXED_DIMENSIONS:
+        distance_expr = sql_cast(
+            ChunkEmbedding.embedding, Vector(HNSW_INDEXED_DIMENSIONS)
+        ).cosine_distance(query_vector)
+        vector_predicates.append(
+            func.vector_dims(ChunkEmbedding.embedding)
+            == literal_column(str(HNSW_INDEXED_DIMENSIONS))
+        )
+    else:
+        distance_expr = ChunkEmbedding.embedding.cosine_distance(query_vector)
+    distance = distance_expr.label("distance")
     return (
         select(KnowledgeChunk.id, distance)
         .select_from(KnowledgeChunk)
@@ -192,10 +226,9 @@ def vector_statement(
                 project_id=project_id,
                 access_filter=access_filter,
             ),
-            ChunkEmbedding.embedding_profile_id == embedding_profile_id,
-            ChunkEmbedding.embedding_profile_scope_org_id == embedding_profile_scope_org_id,
+            *vector_predicates,
         )
-        .order_by(distance, KnowledgeChunk.id)
+        .order_by(distance_expr, KnowledgeChunk.id)
         .limit(candidate_limit)
     )
 

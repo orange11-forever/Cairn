@@ -247,4 +247,5 @@ async def stream_conversation_turn(
         conversation_id=conversation_id,
         turn_id=payload.id,
         trace_id=audit.trace_id,
+        user_id=identity.user.id,
     )

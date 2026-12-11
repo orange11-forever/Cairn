@@ -546,3 +546,189 @@ def test_xlsx_parser_counts_four_byte_unicode_and_newlines_across_sheets(
             XlsxParser().parse(BytesIO(_save(workbook)))
         assert caught.value.code == "parser_failed"
         assert joined_calls == [1]
+
+
+def _relocate_first_worksheet(
+    package: bytes,
+    *,
+    target_member: str,
+    rel_target: str,
+    sheet_content: bytes | None = None,
+    content_type: str | None = (
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"
+    ),
+    sheet_first: bool = False,
+) -> bytes:
+    entries: list[tuple[str, bytes]] = []
+    with ZipFile(BytesIO(package), "r") as source:
+        for member in source.infolist():
+            data = source.read(member)
+            if member.filename == "xl/worksheets/sheet1.xml":
+                entries.append((target_member, data if sheet_content is None else sheet_content))
+            elif member.filename == "xl/_rels/workbook.xml.rels":
+                data = data.replace(b'Target="worksheets/sheet1.xml"', f'Target="{rel_target}"'.encode())
+                data = data.replace(
+                    b'Target="/xl/worksheets/sheet1.xml"',
+                    f'Target="{rel_target}"'.encode(),
+                )
+                entries.append((member.filename, data))
+            elif member.filename == "[Content_Types].xml":
+                data = data.replace(
+                    b'PartName="/xl/worksheets/sheet1.xml"',
+                    f'PartName="/{target_member}"'.encode(),
+                )
+                if content_type is not None:
+                    data = data.replace(
+                        b"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml",
+                        content_type.encode(),
+                    )
+                entries.append((member.filename, data))
+            else:
+                entries.append((member.filename, data))
+    if sheet_first:
+        entries.sort(key=lambda item: 0 if item[0] == target_member else 1)
+    output = BytesIO()
+    with ZipFile(output, "w", compression=ZIP_DEFLATED) as target:
+        for name, data in entries:
+            target.writestr(name, data)
+    return output.getvalue()
+
+
+@pytest.mark.parametrize(
+    "content_type",
+    [
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml",
+        "application/octet-stream",
+    ],
+    ids=("xml-content-type", "octet-stream-content-type"),
+)
+def test_xlsx_parser_rejects_doctype_and_entity_in_non_xml_worksheet_part(
+    monkeypatch: pytest.MonkeyPatch,
+    content_type: str,
+) -> None:
+    """Break caught: renamed XML parts must not bypass OPC DOCTYPE/ENTITY preflight."""
+    from cairn_worker.parsers import xlsx as xlsx_parser
+
+    base = _structured_xlsx()
+    with ZipFile(BytesIO(base), "r") as source:
+        sheet_xml = source.read("xl/worksheets/sheet1.xml")
+    hostile = sheet_xml.replace(
+        b"<worksheet",
+        b'<!DOCTYPE worksheet [<!ENTITY xxe SYSTEM "file:///private">]><worksheet',
+        1,
+    )
+    crafted = _relocate_first_worksheet(
+        base,
+        target_member="xl/sheet1.dat",
+        rel_target="sheet1.dat",
+        sheet_content=hostile,
+        content_type=content_type,
+        sheet_first=True,
+    )
+    loaded = [False]
+
+    def unexpected_load(*args: object, **kwargs: object) -> object:
+        del args, kwargs
+        loaded[0] = True
+        raise AssertionError("hostile renamed worksheet reached openpyxl")
+
+    monkeypatch.setattr(xlsx_parser, "load_workbook", unexpected_load)
+    with pytest.raises(WorkerFailure) as caught:
+        XlsxParser().parse(BytesIO(crafted))
+    assert caught.value.code == "parser_failed"
+    assert caught.value.retryable is False
+    assert loaded == [False]
+
+
+@pytest.mark.parametrize(
+    ("target_member", "rel_target"),
+    [
+        ("xl/sheet1.dat", "sheet1.dat"),
+        ("xl/sheet1.xml", "/xl/sheet1.xml"),
+    ],
+    ids=("dat-relative", "xml-relocated"),
+)
+def test_xlsx_parser_preflights_extreme_coordinates_in_relocated_worksheet(
+    monkeypatch: pytest.MonkeyPatch,
+    target_member: str,
+    rel_target: str,
+) -> None:
+    """Break caught: relocated/renamed worksheets must not bypass coordinate preflight."""
+    from cairn_worker.parsers import xlsx as xlsx_parser
+
+    workbook = Workbook()
+    active = workbook.active
+    assert active is not None
+    active["XFD1048576"] = "extreme"
+    base = _understate_first_worksheet_dimension(_save(workbook))
+    crafted = _relocate_first_worksheet(
+        base,
+        target_member=target_member,
+        rel_target=rel_target,
+        content_type="application/octet-stream",
+    )
+    loaded = [False]
+
+    def unexpected_load(*args: object, **kwargs: object) -> object:
+        del args, kwargs
+        loaded[0] = True
+        raise AssertionError("extreme coordinates in relocated worksheet reached openpyxl")
+
+    monkeypatch.setattr(xlsx_parser, "load_workbook", unexpected_load)
+    with pytest.raises(WorkerFailure) as caught:
+        XlsxParser().parse(BytesIO(crafted))
+    assert caught.value.code == "parser_failed"
+    assert caught.value.retryable is False
+    assert loaded == [False]
+
+
+def test_xlsx_parser_still_parses_safe_renamed_worksheet_part() -> None:
+    """Break caught: safe non-.xml worksheet parts should remain parseable after preflight."""
+    workbook = Workbook()
+    active = workbook.active
+    assert active is not None
+    active.title = "Renamed"
+    active["A1"] = "hello"
+    crafted = _relocate_first_worksheet(
+        _save(workbook),
+        target_member="xl/sheet1.dat",
+        rel_target="sheet1.dat",
+    )
+
+    blocks = XlsxParser().parse(BytesIO(crafted))
+
+    assert [block.text for block in blocks] == ["hello"]
+
+
+def test_xlsx_parser_skips_hidden_and_very_hidden_worksheets() -> None:
+    """Break caught: hidden and veryHidden sheets must not leak into searchable chunks."""
+    workbook = Workbook()
+    visible = workbook.active
+    assert visible is not None
+    visible.title = "Visible"
+    visible["A1"] = "public value"
+    hidden = workbook.create_sheet("Hidden")
+    hidden.sheet_state = "hidden"
+    hidden["A1"] = "hidden secret"
+    very_hidden = workbook.create_sheet("VeryHidden")
+    very_hidden.sheet_state = "veryHidden"
+    very_hidden["A1"] = "very hidden secret"
+
+    blocks = XlsxParser().parse(BytesIO(_save(workbook)))
+
+    assert [block.text for block in blocks] == ["public value"]
+    assert [block.locator.model_dump(by_alias=True)["sheet"] for block in blocks] == ["Visible"]
+
+    blank_visible_only_hidden_text = Workbook()
+    blank_visible = blank_visible_only_hidden_text.active
+    assert blank_visible is not None
+    blank_visible.title = "BlankVisible"
+    hidden_only = blank_visible_only_hidden_text.create_sheet("SecretOnly")
+    hidden_only.sheet_state = "hidden"
+    hidden_only["A1"] = "hidden only"
+    very_hidden_only = blank_visible_only_hidden_text.create_sheet("VerySecretOnly")
+    very_hidden_only.sheet_state = "veryHidden"
+    very_hidden_only["A1"] = "very hidden only"
+    with pytest.raises(WorkerFailure) as caught:
+        XlsxParser().parse(BytesIO(_save(blank_visible_only_hidden_text)))
+    assert caught.value.code == "no_extractable_text"
