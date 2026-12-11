@@ -358,11 +358,12 @@ pnpm typecheck:worker
 pnpm test:desktop
 pnpm lint:desktop
 pnpm typecheck:desktop
+pnpm verify:fast
 pnpm verify:core
 pnpm verify
 ```
 
-`pnpm verify:core` 会创建独立 Compose project 和临时 PostgreSQL/MinIO 卷，执行迁移、对象存储与活动 Embedding Profile 初始化、复用活动 MinIO 容器的签名对象烟雾测试、API/Worker 集成测试和 SDK 漂移检查，然后启动本地假 Embedding、API 与 Worker。Chromium 通过真实签名 PUT 上传中英文文本，等待 Worker 发布索引，再验证混合搜索、行号引用上下文和授权下载。最后一段验收继续验证生产构建和 HTTPS 反向代理后的 CORS、Cookie、CSRF 与可信来源 IP。临时证书、进程及 Compose project 会在成功、失败或信号中断后清理；该命令不会接触开发数据库和卷，也不使用外部 Provider 或真实密钥。
+`pnpm verify:fast` 是无需 Docker 或浏览器的快速本地检查入口，覆盖全部静态检查、SDK 校验、API 构建及 Web/API/Worker/Desktop 单元测试；`pnpm verify:core` 会创建独立 Compose project 和临时 PostgreSQL/MinIO 卷（也支持通过 `CAIRN_VERIFY_CORE_MODE=integration|e2e` 分别只跑集成或浏览器 E2E 阶段），执行迁移、对象存储与活动 Embedding Profile 初始化、复用活动 MinIO 容器的签名对象烟雾测试、API/Worker 集成测试和 SDK 漂移检查，然后启动本地假 Embedding、API 与 Worker。Chromium 通过真实签名 PUT 上传中英文文本，等待 Worker 发布索引，再验证混合搜索、行号引用上下文和授权下载。最后一段验收继续验证生产构建和 HTTPS 反向代理后的 CORS、Cookie、CSRF 与可信来源 IP。临时证书、进程及 Compose project 会在成功、失败或信号中断后清理；该命令不会接触开发数据库和卷，也不使用外部 Provider 或真实密钥。
 
 `pnpm verify` 是完整的跨 package 门禁：它覆盖 OpenAPI 生成 SDK 测试与漂移检查、Web、API、Worker、Desktop、Ruff、Pyright、发行包构建与最后的真实核心验证（CI 作业拆分、路径过滤与并行策略见 [CI 门禁说明](docs/ci.md)）。浏览器部分使用生产构建，覆盖登录、刷新恢复、组织显示、注销、兼容路由、360/768/1280 像素布局、亮暗主题、真实项目与项目知识导航、上传、搜索、全文与引用定位、长列表/表格引用、引用上下文、资源重试/删除、长内容换行、触摸目标、无横向溢出和品牌像素契约。Worker package 测试覆盖租约、归档、解析、切分、Embedding 与原子索引语义；真实核心验证覆盖 pgvector、MinIO 签名对象往返、Worker 摄取、项目范围混合搜索和知识 API/SDK 一致性。
 

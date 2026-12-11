@@ -7,6 +7,8 @@ import { load } from "js-yaml";
 
 const REPOSITORY_ROOT = join(import.meta.dirname, "../../../..");
 const WORKFLOW_PATH = join(REPOSITORY_ROOT, ".github/workflows/ci.yml");
+const SETUP_ACTION_REF = "./.github/actions/setup-env";
+const SETUP_ACTION_PATH = join(REPOSITORY_ROOT, ".github/actions/setup-env/action.yml");
 const PYTHON_RUNNER_PATH = join(REPOSITORY_ROOT, "scripts/run-python-tests.py");
 
 const CHECKOUT_ACTION = "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1";
@@ -19,50 +21,8 @@ const ALLOWED_ACTIONS = new Set([
   "astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9",
 ]);
 
-const EXPECTED_UPSTREAM_JOBS = ["changes", "static", "web", "python", "core", "windows"];
-
-const JOB_CONTRACTS = {
-  changes: {
-    keys: ["name", "runs-on", "timeout-minutes", "env", "outputs", "steps"],
-    runsOn: "ubuntu-24.04",
-    env: { CI: "true" },
-    checkoutWith: { "persist-credentials": false, "fetch-depth": 2 },
-  },
-  static: {
-    keys: ["name", "runs-on", "timeout-minutes", "env", "steps"],
-    runsOn: "ubuntu-24.04",
-    env: { CI: "true" },
-    checkoutWith: { "persist-credentials": false },
-  },
-  web: {
-    keys: ["name", "runs-on", "timeout-minutes", "env", "steps"],
-    runsOn: "ubuntu-24.04",
-    env: { CI: "true", CAIRN_VERIFY_SKIP_SDK: "1" },
-    checkoutWith: { "persist-credentials": false },
-  },
-  python: {
-    keys: ["name", "runs-on", "timeout-minutes", "env", "steps"],
-    runsOn: "ubuntu-24.04",
-    env: { CI: "true" },
-    checkoutWith: { "persist-credentials": false },
-  },
-  core: {
-    keys: ["name", "runs-on", "timeout-minutes", "needs", "if", "env", "steps"],
-    runsOn: "ubuntu-24.04",
-    env: { CI: "true", CAIRN_VERIFY_SKIP_SDK: "1" },
-    needs: ["changes"],
-    ifExpression: "needs.changes.outputs.core == 'true'",
-    checkoutWith: { "persist-credentials": false },
-  },
-  windows: {
-    keys: ["name", "runs-on", "timeout-minutes", "needs", "if", "env", "steps"],
-    runsOn: "windows-latest",
-    env: { CI: "true" },
-    needs: ["changes"],
-    ifExpression: "needs.changes.outputs.windows == 'true'",
-    checkoutWith: { "persist-credentials": false },
-  },
-};
+const ALLOWED_RUNNERS = new Set(["ubuntu-24.04", "windows-latest"]);
+const CONDITIONAL_JOBS = ["integration", "e2e", "windows"];
 
 const REQUIRED_WORKFLOW_CHECKS = [
   "test:sdk",
@@ -78,7 +38,7 @@ const REQUIRED_WORKFLOW_CHECKS = [
   "lint:desktop",
   "typecheck:desktop",
   "python3 scripts/run-python-tests.py",
-  "verify:core",
+  "pnpm verify:core",
   "apps/desktop/tests/windows_owned_files.ps1",
   "apps/desktop/tests/windows_prerequisites.ps1",
 ];
@@ -90,27 +50,23 @@ const REQUIRED_PYTHON_RUNNER_SUITES = [
   { name: "scripts", pkg: "cairn-api", target: "scripts/tests" },
 ];
 
-async function readWorkflow() {
-  return readFile(WORKFLOW_PATH, "utf8");
-}
-
-async function readPythonRunner() {
-  return readFile(PYTHON_RUNNER_PATH, "utf8");
+async function readInputs() {
+  const [workflow, setupAction, pythonRunner] = await Promise.all([
+    readFile(WORKFLOW_PATH, "utf8"),
+    readFile(SETUP_ACTION_PATH, "utf8"),
+    readFile(PYTHON_RUNNER_PATH, "utf8"),
+  ]);
+  return {
+    workflow,
+    localActions: { [SETUP_ACTION_REF]: setupAction },
+    pythonRunner,
+  };
 }
 
 function assertRecord(value, label) {
   assert.ok(
     value !== null && typeof value === "object" && !Array.isArray(value),
     `${label} must be a mapping`,
-  );
-}
-
-function assertExactKeys(value, expectedKeys, label) {
-  assertRecord(value, label);
-  assert.deepEqual(
-    Object.keys(value).sort(),
-    [...expectedKeys].sort(),
-    `${label} keys must be exact`,
   );
 }
 
@@ -122,16 +78,29 @@ function hasKey(value, key) {
   );
 }
 
-function assertPinnedAllowedActions(steps, jobName) {
-  assert.ok(Array.isArray(steps) && steps.length > 0, `${jobName} must define steps`);
-  for (const step of steps) {
+function assertPinnedExternalAction(uses, context) {
+  assert.match(
+    uses,
+    /^[^@]+@[0-9a-f]{40}$/,
+    `${context}: action must use a full commit SHA: ${uses}`,
+  );
+  assert.ok(ALLOWED_ACTIONS.has(uses), `${context}: action is not allowlisted: ${uses}`);
+}
+
+function validateCompositeAction(ref, source) {
+  const action = load(source);
+  assertRecord(action, ref);
+  assertRecord(action.runs, `${ref} runs`);
+  assert.equal(action.runs.using, "composite", `${ref} must be a composite action`);
+  assert.ok(Array.isArray(action.runs.steps) && action.runs.steps.length > 0, `${ref} must define steps`);
+  assert.equal(hasKey(action, "continue-on-error"), false, `${ref} must not use continue-on-error`);
+
+  for (const step of action.runs.steps) {
     if ("uses" in step) {
-      assert.match(
-        step.uses,
-        /^[^@]+@[0-9a-f]{40}$/,
-        `action must use a full commit SHA: ${step.uses}`,
-      );
-      assert.ok(ALLOWED_ACTIONS.has(step.uses), `action is not allowlisted: ${step.uses}`);
+      assertPinnedExternalAction(step.uses, ref);
+    }
+    if ("run" in step) {
+      assert.equal(typeof step.shell, "string", `${ref} run steps must specify shell`);
     }
   }
 }
@@ -151,13 +120,9 @@ function validatePythonRunner(source) {
   }
 }
 
-function validateWorkflow(source, pythonRunnerSource) {
+function validateWorkflow(source, { localActions = {}, pythonRunner } = {}) {
   const workflow = load(source);
-  assertExactKeys(
-    workflow,
-    ["name", "on", "permissions", "concurrency", "jobs"],
-    "workflow",
-  );
+  assertRecord(workflow, "workflow");
   assert.equal(workflow.name, "CI");
   assert.deepEqual(workflow.on, {
     pull_request: { branches: ["main"] },
@@ -168,39 +133,46 @@ function validateWorkflow(source, pythonRunnerSource) {
     group: "${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}",
     "cancel-in-progress": "${{ github.event_name == 'pull_request' }}",
   });
+  assert.equal(hasKey(workflow, "continue-on-error"), false, "workflow must not use continue-on-error");
 
-  assertExactKeys(workflow.jobs, [...EXPECTED_UPSTREAM_JOBS, "verify"], "job");
-
+  assertRecord(workflow.jobs, "jobs");
+  const validatedActions = new Set();
   const runCommands = [];
-  for (const jobName of EXPECTED_UPSTREAM_JOBS) {
-    const job = workflow.jobs[jobName];
-    const contract = JOB_CONTRACTS[jobName];
-    assertExactKeys(job, contract.keys, `${jobName} job`);
-    assert.equal(job["runs-on"], contract.runsOn);
+
+  for (const [jobName, job] of Object.entries(workflow.jobs)) {
+    assertRecord(job, `${jobName} job`);
+    assert.equal("permissions" in job, false, `${jobName} job must not override permissions`);
+    assert.ok(ALLOWED_RUNNERS.has(job["runs-on"]), `${jobName} uses unapproved runner: ${job["runs-on"]}`);
     assert.ok(
       Number.isInteger(job["timeout-minutes"]) &&
         job["timeout-minutes"] > 0 &&
         job["timeout-minutes"] <= 30,
-      `${jobName} job must have a bounded timeout`,
+      `${jobName} job must have a bounded timeout <= 30 minutes`,
     );
-    assert.deepEqual(job.env, contract.env);
-    if (contract.needs !== undefined) {
-      assert.deepEqual(job.needs, contract.needs);
-    }
-    if (contract.ifExpression !== undefined) {
-      assert.equal(job.if, contract.ifExpression);
-    }
+    assert.ok(Array.isArray(job.steps) && job.steps.length > 0, `${jobName} must define steps`);
 
-    assertPinnedAllowedActions(job.steps, jobName);
-    const checkout = job.steps[0];
-    assert.equal(
-      checkout.uses,
-      CHECKOUT_ACTION,
-      `${jobName} job must start with pinned checkout`,
-    );
-    assert.deepEqual(checkout.with, contract.checkoutWith);
-
+    let checkedOut = false;
     for (const step of job.steps) {
+      if ("uses" in step) {
+        if (step.uses.startsWith("./.github/actions/")) {
+          assert.ok(checkedOut, `${jobName} must checkout before calling local action ${step.uses}`);
+          assert.ok(step.uses in localActions, `unknown local action: ${step.uses}`);
+          if (!validatedActions.has(step.uses)) {
+            validateCompositeAction(step.uses, localActions[step.uses]);
+            validatedActions.add(step.uses);
+          }
+        } else {
+          assertPinnedExternalAction(step.uses, jobName);
+          if (step.uses === CHECKOUT_ACTION) {
+            assert.equal(
+              step.with?.["persist-credentials"],
+              false,
+              `${jobName} checkout must disable persist-credentials`,
+            );
+            checkedOut = true;
+          }
+        }
+      }
       if (typeof step.run === "string") {
         runCommands.push(step.run);
       }
@@ -208,82 +180,52 @@ function validateWorkflow(source, pythonRunnerSource) {
   }
 
   const changes = workflow.jobs.changes;
-  assert.deepEqual(changes.outputs, {
-    core: "${{ steps.detect.outputs.core }}",
-    windows: "${{ steps.detect.outputs.windows }}",
-  });
-  const changesRun = changes.steps.map((step) => step.run ?? "").join("\n");
-  assert.ok(changesRun.includes("diff --name-only HEAD^1 HEAD"));
-  assert.ok(changesRun.includes("^(docs/.*|.*\\.md|LICENSE|\\.gitignore)$"));
-  assert.ok(changesRun.includes("^(apps/desktop/|\\.github/workflows/ci\\.yml$)"));
-
-  const web = workflow.jobs.web;
-  const webUses = web.steps.map((step) => step.uses ?? "").join("\n");
-  const webRuns = web.steps.map((step) => step.run ?? "").join("\n");
-  assert.equal(webUses.includes("setup-python"), false, "web job must not set up Python");
-  assert.equal(webUses.includes("setup-uv"), false, "web job must not set up uv");
-  assert.equal(webRuns.includes("uv sync"), false, "web job must not run uv sync");
-
-  const pythonJob = workflow.jobs.python;
-  const pythonRuns = pythonJob.steps.map((step) => step.run ?? "").join("\n");
-  assert.ok(
-    pythonRuns.includes("python3 scripts/run-python-tests.py"),
-    "python job must invoke scripts/run-python-tests.py",
-  );
-  if (pythonRunnerSource !== undefined) {
-    validatePythonRunner(pythonRunnerSource);
+  assertRecord(changes, "changes job");
+  assert.equal(changes.steps[0].with?.["fetch-depth"], 2, "changes checkout needs fetch-depth: 2");
+  for (const scope of CONDITIONAL_JOBS) {
+    assert.equal(changes.outputs?.[scope], `\${{ steps.detect.outputs.${scope} }}`);
+    const conditionalJob = workflow.jobs[scope];
+    assertRecord(conditionalJob, `${scope} job`);
+    assert.ok(conditionalJob.needs?.includes("changes"), `${scope} must depend on changes`);
+    assert.equal(conditionalJob.if, `needs.changes.outputs.${scope} == 'true'`);
   }
 
-  const windowsJob = workflow.jobs.windows;
-  const windowsActions = windowsJob.steps.filter((step) => "uses" in step).map((step) => step.uses);
+  assert.equal(workflow.jobs.integration.env?.CAIRN_VERIFY_CORE_MODE, "integration");
+  assert.equal(
+    workflow.jobs.integration.steps.some((step) => step.run?.includes("playwright install")),
+    false,
+    "integration job should not install Playwright Chromium",
+  );
+  assert.equal(workflow.jobs.e2e.env?.CAIRN_VERIFY_CORE_MODE, "e2e");
+
+  assert.equal(workflow.jobs.windows["runs-on"], "windows-latest");
   assert.deepEqual(
-    windowsActions,
+    workflow.jobs.windows.steps.filter((step) => "uses" in step).map((step) => step.uses),
     [CHECKOUT_ACTION],
     "windows job must remain lightweight with only checkout",
   );
 
   const verify = workflow.jobs.verify;
-  assertExactKeys(
-    verify,
-    ["name", "runs-on", "timeout-minutes", "needs", "if", "steps"],
-    "verify job",
-  );
+  assertRecord(verify, "verify job");
   assert.equal(verify.name, "Full verification");
-  assert.equal(verify["runs-on"], "ubuntu-24.04");
-  assert.ok(
-    Number.isInteger(verify["timeout-minutes"]) &&
-      verify["timeout-minutes"] > 0 &&
-      verify["timeout-minutes"] <= 30,
-    "verify job must have a bounded timeout",
-  );
-  assert.deepEqual(verify.needs, EXPECTED_UPSTREAM_JOBS);
   assert.equal(verify.if, "always()");
-  assertPinnedAllowedActions(verify.steps, "verify");
-
-  const verifyStep = verify.steps[0];
-  assertRecord(verifyStep.env, "verify step env");
-  assert.deepEqual(verifyStep.env, {
-    CHANGES_RESULT: "${{ needs.changes.result }}",
-    STATIC_RESULT: "${{ needs.static.result }}",
-    WEB_RESULT: "${{ needs.web.result }}",
-    PYTHON_RESULT: "${{ needs.python.result }}",
-    CORE_RESULT: "${{ needs.core.result }}",
-    WINDOWS_RESULT: "${{ needs.windows.result }}",
-    CORE_REQUIRED: "${{ needs.changes.outputs.core }}",
-    WINDOWS_REQUIRED: "${{ needs.changes.outputs.windows }}",
-  });
-  assert.equal(typeof verifyStep.run, "string");
-  for (const check of [
-    'check_required "changes" "$CHANGES_RESULT"',
-    'check_required "static" "$STATIC_RESULT"',
-    'check_required "web" "$WEB_RESULT"',
-    'check_required "python" "$PYTHON_RESULT"',
-    'check_conditional "core" "$CORE_REQUIRED" "$CORE_RESULT"',
-    'check_conditional "windows" "$WINDOWS_REQUIRED" "$WINDOWS_RESULT"',
-  ]) {
+  const upstreamJobs = Object.keys(workflow.jobs).filter((name) => name !== "verify");
+  assert.deepEqual(
+    [...(verify.needs ?? [])].sort(),
+    [...upstreamJobs].sort(),
+    "verify job must depend on every upstream job",
+  );
+  const verifyEnvValues = Object.values(verify.steps[0]?.env ?? {});
+  for (const jobName of upstreamJobs) {
     assert.ok(
-      verifyStep.run.includes(check),
-      `verify job must check upstream result: ${check}`,
+      verifyEnvValues.includes(`\${{ needs.${jobName}.result }}`),
+      `verify job must inspect ${jobName} result`,
+    );
+  }
+  for (const scope of CONDITIONAL_JOBS) {
+    assert.ok(
+      verifyEnvValues.includes(`\${{ needs.changes.outputs.${scope} }}`),
+      `verify job must inspect ${scope} scope output`,
     );
   }
 
@@ -294,7 +236,10 @@ function validateWorkflow(source, pythonRunnerSource) {
       `CI jobs must cover required verification check: ${check}`,
     );
   }
-  assert.equal(hasKey(workflow, "continue-on-error"), false);
+
+  if (pythonRunner !== undefined) {
+    validatePythonRunner(pythonRunner);
+  }
 }
 
 function replaceOnce(source, target, replacement) {
@@ -302,49 +247,69 @@ function replaceOnce(source, target, replacement) {
   return source.replace(target, replacement);
 }
 
-test("CI workflow has the exact secure parallel verification structure", async () => {
-  validateWorkflow(await readWorkflow(), await readPythonRunner());
+test("CI workflow and composite action satisfy security and coverage invariants", async () => {
+  const { workflow, localActions, pythonRunner } = await readInputs();
+  validateWorkflow(workflow, { localActions, pythonRunner });
 });
 
 test("CI workflow rejects malformed YAML", async () => {
-  const workflow = await readWorkflow();
-  assert.throws(() => validateWorkflow(`${workflow}\nmalformed: [\n`), {
+  const { workflow, localActions } = await readInputs();
+  assert.throws(() => validateWorkflow(`${workflow}\nmalformed: [\n`, { localActions }), {
     name: "YAMLException",
   });
 });
 
 test("CI workflow rejects job-level permission overrides", async () => {
-  const workflow = await readWorkflow();
+  const { workflow, localActions } = await readInputs();
   const mutated = replaceOnce(
     workflow,
-    "    timeout-minutes: 30\n",
-    "    timeout-minutes: 30\n    permissions:\n      contents: write\n",
+    "    timeout-minutes: 20\n",
+    "    timeout-minutes: 20\n    permissions:\n      contents: write\n",
   );
-  assert.throws(() => validateWorkflow(mutated), /core job keys must be exact/);
+  assert.throws(() => validateWorkflow(mutated, { localActions }), /must not override permissions/);
 });
 
-test("CI workflow rejects extra unpinned actions", async () => {
-  const workflow = await readWorkflow();
+test("CI workflow rejects unpinned third-party actions", async () => {
+  const { workflow, localActions } = await readInputs();
   const mutated = replaceOnce(
     workflow,
-    "      - name: Run core integration and browser verification\n        run: pnpm verify:core\n",
-    "      - name: Run core integration and browser verification\n        run: pnpm verify:core\n\n      - name: Upload artifact\n        uses: actions/upload-artifact@main\n",
+    "      - name: Run browser E2E and auth proxy verification\n        run: pnpm verify:core\n",
+    "      - name: Run browser E2E and auth proxy verification\n        run: pnpm verify:core\n\n      - name: Upload artifact\n        uses: actions/upload-artifact@main\n",
   );
-  assert.throws(() => validateWorkflow(mutated), /action must use a full commit SHA/);
+  assert.throws(() => validateWorkflow(mutated, { localActions }), /must use a full commit SHA/);
 });
 
-test("CI workflow rejects extra jobs", async () => {
-  const workflow = await readWorkflow();
-  const mutated = `${workflow}\n  publish:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: echo publish\n`;
-  assert.throws(() => validateWorkflow(mutated), /job keys must be exact/);
+test("CI workflow rejects unpinned actions inside local composite actions", async () => {
+  const { workflow, localActions } = await readInputs();
+  const mutatedAction = replaceOnce(
+    localActions[SETUP_ACTION_REF],
+    "uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0",
+    "uses: astral-sh/setup-uv@v9",
+  );
+  assert.throws(
+    () =>
+      validateWorkflow(workflow, {
+        localActions: { [SETUP_ACTION_REF]: mutatedAction },
+      }),
+    /must use a full commit SHA/,
+  );
+});
+
+test("CI workflow rejects jobs omitted from verify gate", async () => {
+  const { workflow, localActions } = await readInputs();
+  const mutated = `${workflow}\n  publish:\n    runs-on: ubuntu-24.04\n    timeout-minutes: 5\n    steps:\n      - run: echo publish\n`;
+  assert.throws(
+    () => validateWorkflow(mutated, { localActions }),
+    /verify job must depend on every upstream job/,
+  );
 });
 
 test("CI workflow rejects continue-on-error", async () => {
-  const workflow = await readWorkflow();
+  const { workflow, localActions } = await readInputs();
   const mutated = replaceOnce(
     workflow,
-    "      - name: Run web tests\n        run: pnpm test:web\n",
-    "      - name: Run web tests\n        continue-on-error: true\n        run: pnpm test:web\n",
+    "      - name: Run web tests\n",
+    "      - name: Run web tests\n        continue-on-error: true\n",
   );
-  assert.throws(() => validateWorkflow(mutated));
+  assert.throws(() => validateWorkflow(mutated, { localActions }), /continue-on-error/);
 });

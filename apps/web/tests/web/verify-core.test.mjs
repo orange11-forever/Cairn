@@ -7,6 +7,7 @@ import {
   createShutdownController,
   createStageRunner,
   createVerificationProjectName,
+  resolveCoreStages,
   resolveVerificationConfig,
   runCoreVerification,
 } from "../../../../scripts/verify-core.mjs";
@@ -262,6 +263,64 @@ test("successful verification follows the required stage order", async () => {
     "--volumes",
     "--remove-orphans",
   ]);
+});
+
+test("core verification modes cleanly split integration and e2e stages", async () => {
+  assert.deepEqual(resolveCoreStages("integration"), [
+    "migrate",
+    "object-store-bootstrap",
+    "minio",
+    "embedding-profile-bootstrap",
+    "api-integration",
+    "worker-integration",
+  ]);
+  assert.deepEqual(resolveCoreStages("e2e"), [
+    "migrate",
+    "object-store-bootstrap",
+    "embedding-profile-bootstrap",
+    "seed",
+    "sdk",
+    "embedding",
+    "worker-preflight",
+    "api",
+    "worker",
+    "web-build",
+    "browser",
+    "production",
+  ]);
+  assert.throws(() => resolveCoreStages("invalid"), /CAIRN_VERIFY_CORE_MODE/);
+
+  const ranIntegration = [];
+  assert.equal(
+    await runCoreVerification({
+      projectName: "cairn-test-mode-integration",
+      environment: { CAIRN_VERIFY_CORE_MODE: "integration" },
+      compose: async () => 0,
+      run: async (stage) => {
+        ranIntegration.push(stage);
+        return 0;
+      },
+      reportError: () => undefined,
+    }),
+    0,
+  );
+  assert.deepEqual(ranIntegration, resolveCoreStages("integration"));
+
+  const ranE2e = [];
+  assert.equal(
+    await runCoreVerification({
+      projectName: "cairn-test-mode-e2e",
+      environment: { CAIRN_VERIFY_CORE_MODE: "e2e" },
+      compose: async () => 0,
+      run: async (stage) => {
+        ranE2e.push(stage);
+        return 0;
+      },
+      reportError: () => undefined,
+    }),
+    0,
+  );
+  assert.deepEqual(ranE2e, resolveCoreStages("e2e"));
 });
 
 test("Compose startup failure still cleans only the requested verification project", async () => {
